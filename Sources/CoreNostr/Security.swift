@@ -59,12 +59,12 @@ public struct Security: Sendable {
         let lowerString = string.lowercased()
         
         // Check for hex strings that look like keys (64 chars for private keys)
-        if string.count == 64 && string.allSatisfy({ $0.isHexDigit }) {
+        if string.isHex(length: 64) {
             return false
         }
-        
+
         // Check for hex strings that might be signatures (128 chars)
-        if string.count == 128 && string.allSatisfy({ $0.isHexDigit }) {
+        if string.isHex(length: 128) {
             return false
         }
         
@@ -115,24 +115,29 @@ public struct Security: Sendable {
 /// Extension to make Data support constant-time operations (if not already present)
 extension Data {
     /// Constant-time equality check to mitigate timing attacks
+    ///
+    /// How long the comparison takes depends on the lengths of the two values
+    /// and never on where they differ. Values of different lengths are never
+    /// equal.
+    ///
     /// - Parameter other: Other data to compare
     /// - Returns: True if equal, false otherwise
     public func constantTimeEquals(_ other: Data) -> Bool {
-        // Use XOR to compare bytes without early exit
-        var result: UInt8 = 0
-        let maxLen = Swift.max(self.count, other.count)
-        
-        // Compare lengths in constant time
-        result |= UInt8(self.count ^ other.count)
-        
-        // Compare bytes
-        for i in 0..<maxLen {
-            let a: UInt8 = i < self.count ? self[i] : 0
-            let b: UInt8 = i < other.count ? other[i] : 0
-            result |= a ^ b
+        // The length difference shares an accumulator with the byte
+        // differences, and that accumulator is an `Int`. Either side can be
+        // as long as whoever sent it cared to make it, so the difference does
+        // not fit in a byte, and narrowing it to one traps.
+        var difference = count ^ other.count
+
+        // Offsets rather than indices: a slice of `Data` keeps the indices of
+        // the buffer it was cut from.
+        for offset in 0..<Swift.max(count, other.count) {
+            let lhs = offset < count ? self[startIndex + offset] : 0
+            let rhs = offset < other.count ? other[other.startIndex + offset] : 0
+            difference |= Int(lhs ^ rhs)
         }
-        
-        return result == 0
+
+        return difference == 0
     }
 }
 

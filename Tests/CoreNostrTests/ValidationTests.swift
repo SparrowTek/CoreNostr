@@ -27,7 +27,48 @@ struct ValidationTests {
         let upperHex = "3BF0C63FCB93463407AF97A5E5EE64FA883D107EF9E558472C4EB9AAAEFA459D"
         #expect(Validation.isValidHex(upperHex, length: 64))
     }
-    
+
+    @Test("Hex validation accepts ASCII digits only", arguments: [
+        // A digit carrying combining marks: one character, several bytes.
+        String(repeating: "0\u{0301}", count: 64),
+        // Full-width digits and letters.
+        String(repeating: "\u{FF10}", count: 64),
+        String(repeating: "\u{FF21}", count: 64),
+        // Arabic-Indic digits.
+        String(repeating: "\u{0661}", count: 64),
+        // Signs and whitespace, which integer parsing tolerates.
+        "+" + String(repeating: "a", count: 63),
+        " " + String(repeating: "a", count: 63),
+        String(repeating: "a", count: 63) + "\n"
+    ])
+    func testHexValidationRejectsLookalikes(candidate: String) {
+        #expect(candidate.count == 64)
+
+        #expect(!Validation.isValidHex(candidate, length: 64))
+        #expect(!Validation.isValidPublicKey(candidate))
+        #expect(!Validation.isValidPrivateKey(candidate))
+        #expect(!Validation.isValidEventId(candidate))
+        #expect(!Validation.isValidSignature(candidate + candidate))
+        #expect(!NostrCrypto.isValidEventId(candidate))
+        #expect(!NostrCrypto.isValidPublicKey(candidate))
+        #expect(!NostrCrypto.isValidPrivateKey(candidate))
+        #expect(!NostrCrypto.isValidSignature(candidate + candidate))
+    }
+
+    @Test("Hex decoding accepts hex digits only", arguments: ["+f", "-0", "+a+b", "0x", "f\u{0301}0\u{0301}"])
+    func testHexDecodingRejectsNonDigits(candidate: String) {
+        #expect(Data(hex: candidate) == nil)
+    }
+
+    @Test("Hex decoding still reads mixed case and ignores spaces")
+    func testHexDecoding() {
+        #expect(Data(hex: "00ff10") == Data([0x00, 0xff, 0x10]))
+        #expect(Data(hex: "AbCd") == Data([0xab, 0xcd]))
+        #expect(Data(hex: "de ad be ef") == Data([0xde, 0xad, 0xbe, 0xef]))
+        #expect(Data(hex: "") == Data())
+        #expect(Data(hex: "abc") == nil)
+    }
+
     @Test("Hex validation throws appropriate errors")
     func testHexValidationThrows() throws {
         // Too short

@@ -95,8 +95,21 @@ public struct NWCError: Codable, Sendable, Error, LocalizedError {
         self.message = message
     }
     
+    /// Decodes an error object, filling in whichever field the wallet left out.
+    ///
+    /// The presence of an `error` object is what says the request failed.
+    /// Wallets do send one with only a code, or only a message; if that
+    /// failed to decode, the whole response would be discarded as unreadable
+    /// and the caller would wait for its timeout instead of hearing the
+    /// refusal.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.code = try container.decodeIfPresent(NWCErrorCode.self, forKey: .code) ?? .other
+        self.message = try container.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+    
     public var errorDescription: String? {
-        return "\(code.rawValue): \(message)"
+        message.isEmpty ? code.rawValue : "\(code.rawValue): \(message)"
     }
 }
 
@@ -316,6 +329,10 @@ public struct NWCConnectionURI: Sendable, Codable {
     
     private static let scheme = "nostr+walletconnect"
     
+    /// The scheme early NIP-47 drafts used. Wallets and saved connection
+    /// strings still carry it, so it is read but never written.
+    private static let legacyScheme = "nostrwalletconnect"
+    
     public init(walletPubkey: String, relays: [String], secret: String, lud16: String? = nil) {
         self.walletPubkey = walletPubkey
         self.relays = relays
@@ -325,18 +342,25 @@ public struct NWCConnectionURI: Sendable, Codable {
     
     /// Parse a NWC URI string
     public init?(from uriString: String) {
+        // Connection strings are pasted and scanned, and arrive with stray
+        // whitespace around them.
+        let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        let lowercased = trimmed.lowercased()
+        guard let scheme = [Self.scheme, Self.legacyScheme].first(where: { lowercased.hasPrefix("\($0):") }) else {
+            return nil
+        }
+        
         // Some wallet services emit the slash-less form
         // ("nostr+walletconnect:pubkey?..."); URL only exposes a host when
         // "//" follows the scheme, so normalize before parsing.
-        var normalized = uriString
-        let lowercased = uriString.lowercased()
-        let schemePrefix = "\(Self.scheme):"
-        if lowercased.hasPrefix(schemePrefix), !lowercased.hasPrefix("\(Self.scheme)://") {
-            normalized = "\(Self.scheme)://" + uriString.dropFirst(schemePrefix.count)
+        var normalized = trimmed
+        if !lowercased.hasPrefix("\(scheme)://") {
+            normalized = "\(scheme)://" + trimmed.dropFirst(scheme.count + 1)
         }
 
         guard let url = URL(string: normalized),
-              url.scheme?.lowercased() == Self.scheme,
+              url.scheme?.lowercased() == scheme,
               let host = url.host else {
             return nil
         }

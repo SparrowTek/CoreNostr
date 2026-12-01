@@ -194,6 +194,26 @@ struct NIP47Tests {
         #expect(response.result == nil)
     }
 
+    @Test("An error object missing a field still decodes as an error", arguments: [
+        (#"{"code":"INSUFFICIENT_BALANCE"}"#, NWCErrorCode.insufficientBalance, ""),
+        (#"{"message":"wallet is locked"}"#, NWCErrorCode.other, "wallet is locked"),
+        (#"{}"#, NWCErrorCode.other, "")
+    ])
+    func testErrorDecodingWithMissingFields(errorJSON: String, code: NWCErrorCode, message: String) throws {
+        let json = Data(#"{"result_type":"pay_invoice","error":\#(errorJSON),"result":null}"#.utf8)
+
+        let response = try JSONDecoder().decode(NWCResponse.self, from: json)
+        let error = try #require(response.error)
+        #expect(error.code == code)
+        #expect(error.message == message)
+    }
+
+    @Test("An error describes itself without a dangling separator")
+    func testErrorDescription() {
+        #expect(NWCError(code: .paymentFailed, message: "no route").errorDescription == "PAYMENT_FAILED: no route")
+        #expect(NWCError(code: .paymentFailed, message: "").errorDescription == "PAYMENT_FAILED")
+    }
+
     // MARK: - URI Interop
 
     @Test("Parses slash-less NWC URI variant")
@@ -210,6 +230,49 @@ struct NIP47Tests {
         #expect(uri.walletPubkey == pubkey)
         #expect(uri.secret == secret)
         #expect(uri.relays == ["wss://relay.damus.io"])
+    }
+
+    @Test("Parses a connection string pasted with whitespace around it", arguments: [
+        "  nostr+walletconnect://%@?relay=wss://relay.example.com&secret=%@  ",
+        "\nnostr+walletconnect://%@?relay=wss://relay.example.com&secret=%@\n",
+        "\tnostr+walletconnect:%@?relay=wss://relay.example.com&secret=%@\r\n"
+    ])
+    func testURIParsingTrimsWhitespace(template: String) throws {
+        let pubkey = String(repeating: "a", count: 64)
+        let secret = String(repeating: "b", count: 64)
+        let uriString = String(format: template, pubkey, secret)
+
+        let uri = try #require(NWCConnectionURI(from: uriString))
+        #expect(uri.walletPubkey == pubkey)
+        #expect(uri.secret == secret)
+        #expect(uri.relays == ["wss://relay.example.com"])
+    }
+
+    @Test("Reads the legacy scheme, and writes the current one", arguments: [
+        "nostrwalletconnect://%@?relay=wss://relay.example.com&secret=%@",
+        "nostrwalletconnect:%@?relay=wss://relay.example.com&secret=%@",
+        "NostrWalletConnect://%@?relay=wss://relay.example.com&secret=%@"
+    ])
+    func testLegacySchemeParsing(template: String) throws {
+        let pubkey = String(repeating: "a", count: 64)
+        let secret = String(repeating: "b", count: 64)
+
+        let uri = try #require(NWCConnectionURI(from: String(format: template, pubkey, secret)))
+        #expect(uri.walletPubkey == pubkey)
+        #expect(uri.secret == secret)
+        #expect(uri.relays == ["wss://relay.example.com"])
+        #expect(uri.toURI().hasPrefix("nostr+walletconnect://"))
+    }
+
+    @Test("Other schemes are not connection strings", arguments: [
+        "bunker://%@?relay=wss://relay.example.com&secret=%@",
+        "https://%@?relay=wss://relay.example.com&secret=%@",
+        "walletconnect://%@?relay=wss://relay.example.com&secret=%@",
+        "%@?relay=wss://relay.example.com&secret=%@"
+    ])
+    func testOtherSchemesRejected(template: String) {
+        let uriString = String(format: template, String(repeating: "a", count: 64), String(repeating: "b", count: 64))
+        #expect(NWCConnectionURI(from: uriString) == nil)
     }
 
     // MARK: - Request Encoding

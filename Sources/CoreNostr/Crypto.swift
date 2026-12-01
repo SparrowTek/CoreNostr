@@ -134,9 +134,13 @@ public struct KeyPair: Sendable, Codable {
         let serializedEvent = event.serializedForSigning()
         let eventData = Data(serializedEvent.utf8)
         
-        // Verify the event ID matches using constant-time comparison
+        // Verify the event ID matches using constant-time comparison. The id
+        // has to be spelled the one way NIP-01 defines, lowercase hex: if any
+        // other spelling of the same hash also verified, one signed event
+        // would have many ids, and whatever deduplicates events by id would
+        // take each of them for a new event.
         let calculatedId = event.calculateId()
-        guard Security.constantTimeHexCompare(calculatedId, event.id) else {
+        guard Security.constantTimeCompare(calculatedId, event.id) else {
             // Don't reveal the actual values in the error for security
             throw NostrError.invalidEventId(expected: "[REDACTED]", actual: "[REDACTED]")
         }
@@ -225,7 +229,9 @@ extension Data {
     /// - Returns: Data representation, or `nil` if the string is invalid
     init?(hex: String) {
         let cleanHex = hex.replacingOccurrences(of: " ", with: "")
-        guard cleanHex.count % 2 == 0 else { return nil }
+        // Hex digits only: `UInt8(_:radix:)` would also take a sign, and
+        // read "+f" as a byte.
+        guard cleanHex.count.isMultiple(of: 2), cleanHex.isHex else { return nil }
         
         var data = Data(capacity: cleanHex.count / 2)
         var index = cleanHex.startIndex
@@ -279,7 +285,7 @@ public struct NostrCrypto: Sendable {
     /// - Parameter id: The event ID to validate
     /// - Returns: `true` if the ID is a valid 64-character hexadecimal string
     public static func isValidEventId(_ id: EventID) -> Bool {
-        return id.count == 64 && id.allSatisfy { $0.isHexDigit }
+        id.isHex(length: 64)
     }
     
     /// Validates whether a string is a valid public key.
@@ -287,7 +293,7 @@ public struct NostrCrypto: Sendable {
     /// - Parameter key: The public key to validate
     /// - Returns: `true` if the key is a valid 64-character hexadecimal string
     public static func isValidPublicKey(_ key: PublicKey) -> Bool {
-        return key.count == 64 && key.allSatisfy { $0.isHexDigit }
+        key.isHex(length: 64)
     }
     
     /// Validates whether a string is a valid private key.
@@ -295,7 +301,7 @@ public struct NostrCrypto: Sendable {
     /// - Parameter key: The private key to validate
     /// - Returns: `true` if the key is a valid 64-character hexadecimal string
     public static func isValidPrivateKey(_ key: PrivateKey) -> Bool {
-        return key.count == 64 && key.allSatisfy { $0.isHexDigit }
+        key.isHex(length: 64)
     }
     
     /// Validates whether a string is a valid signature.
@@ -303,6 +309,6 @@ public struct NostrCrypto: Sendable {
     /// - Parameter signature: The signature to validate
     /// - Returns: `true` if the signature is a valid 128-character hexadecimal string
     public static func isValidSignature(_ signature: Signature) -> Bool {
-        return signature.count == 128 && signature.allSatisfy { $0.isHexDigit }
+        signature.isHex(length: 128)
     }
 }

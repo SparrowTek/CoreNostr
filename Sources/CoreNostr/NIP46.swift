@@ -51,11 +51,12 @@ public enum NIP46 {
             guard let components = URLComponents(string: normalized),
                   components.scheme == "bunker",
                   let host = components.host,
-                  host.count == 64 else {
+                  Validation.isValidPublicKey(host) else {
                 return nil
             }
             
-            self.signerPubkey = host
+            // Events carry lowercase keys, and keys are compared as strings.
+            self.signerPubkey = host.lowercased()
             
             // Parse relay URLs
             var relays: [String] = []
@@ -176,11 +177,12 @@ public enum NIP46 {
             guard let components = URLComponents(string: uri),
                   components.scheme == "nostrconnect",
                   let host = components.host,
-                  host.count == 64 else {
+                  Validation.isValidPublicKey(host) else {
                 return nil
             }
 
-            self.clientPubkey = host
+            // Events carry lowercase keys, and keys are compared as strings.
+            self.clientPubkey = host.lowercased()
 
             guard let queryItems = components.percentEncodedQueryItems else { return nil }
 
@@ -295,6 +297,18 @@ public enum NIP46 {
             self.method = methodString
             self.params = params
         }
+        
+        /// Decodes a request, reading a missing `params` as no parameters.
+        ///
+        /// Clients leave the array out for methods that take none, such as
+        /// `ping`. A request the signer cannot decode gets no answer at all,
+        /// so the client would be left waiting out its timeout.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = try container.decode(String.self, forKey: .id)
+            self.method = try container.decode(String.self, forKey: .method)
+            self.params = try container.decodeIfPresent([String].self, forKey: .params) ?? []
+        }
     }
     
     /// A response from the remote signer.
@@ -307,6 +321,35 @@ public enum NIP46 {
         
         /// Error message if the request failed.
         public let error: String?
+        
+        init(id: String, result: String?, error: String?) {
+            self.id = id
+            self.result = result
+            self.error = error
+        }
+        
+        /// Decodes a response, which has to carry a result, an error, or both.
+        ///
+        /// Both fields are optional on the wire, so without this any object
+        /// with an `id` would decode as a response — a request included. A
+        /// request and its response are encrypted under the same conversation
+        /// key, which lets a relay hand a client its own request back; read as
+        /// a response, that would look like a success with nothing in it.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let id = try container.decode(String.self, forKey: .id)
+            let result = try container.decodeIfPresent(String.self, forKey: .result)
+            let error = try container.decodeIfPresent(String.self, forKey: .error)
+            
+            guard result != nil || error != nil else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: container.codingPath,
+                    debugDescription: "A NIP-46 response carries a result or an error"
+                ))
+            }
+            
+            self.init(id: id, result: result, error: error)
+        }
         
         /// Whether this is an auth_url challenge.
         public var isAuthChallenge: Bool {
@@ -439,20 +482,35 @@ public enum NIP46 {
         }
         
         /// Parses a permission string (e.g., "sign_event:1" or "nip44_encrypt").
+        ///
+        /// A parameter narrows a permission, so one that cannot be read makes
+        /// the whole string invalid. Dropping it instead would turn
+        /// `sign_event:1x`, or a `sign_event:` with nothing after it, into
+        /// permission to sign every kind. Only `sign_event` takes a parameter,
+        /// and it has to be an event kind written in plain digits.
+        ///
+        /// - Returns: `nil` if the method is unknown or the parameter invalid
         public init?(from string: String) {
-            let parts = string.split(separator: ":")
-            guard let methodPart = parts.first,
-                  let method = Method(rawValue: String(methodPart)) else {
+            let parts = string.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let method = parts.first.flatMap({ Method(rawValue: String($0)) }) else {
                 return nil
             }
             
-            self.method = method
-            
-            if parts.count > 1, let kindValue = Int(parts[1]) {
-                self.kind = kindValue
-            } else {
-                self.kind = nil
+            guard parts.count == 2 else {
+                self.init(method: method)
+                return
             }
+            
+            let parameter = parts[1]
+            guard method == .signEvent,
+                  !parameter.isEmpty,
+                  parameter.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+                  let kind = Int(parameter),
+                  Validation.isValidEventKind(kind) else {
+                return nil
+            }
+            
+            self.init(method: method, kind: kind)
         }
         
         /// String representation for transmission.

@@ -18,8 +18,7 @@ public enum Validation {
     /// - Returns: True if the public key is valid
     public static func isValidPublicKey(_ publicKey: String) -> Bool {
         // Public keys should be 64 hex characters (32 bytes)
-        guard publicKey.count == 64 else { return false }
-        return publicKey.allSatisfy { $0.isHexDigit }
+        publicKey.isHex(length: 64)
     }
     
     /// Validates a public key format, throwing if invalid.
@@ -40,8 +39,7 @@ public enum Validation {
     /// - Returns: True if the private key is valid
     public static func isValidPrivateKey(_ privateKey: String) -> Bool {
         // Private keys should be 64 hex characters (32 bytes)
-        guard privateKey.count == 64 else { return false }
-        return privateKey.allSatisfy { $0.isHexDigit }
+        privateKey.isHex(length: 64)
     }
     
     /// Validates a private key format, throwing if invalid.
@@ -62,8 +60,7 @@ public enum Validation {
     /// - Returns: True if the event ID is valid
     public static func isValidEventId(_ eventId: String) -> Bool {
         // Event IDs should be 64 hex characters (32 bytes SHA-256)
-        guard eventId.count == 64 else { return false }
-        return eventId.allSatisfy { $0.isHexDigit }
+        eventId.isHex(length: 64)
     }
     
     /// Validates an event ID format, throwing if invalid.
@@ -84,8 +81,7 @@ public enum Validation {
     /// - Returns: True if the signature is valid
     public static func isValidSignature(_ signature: String) -> Bool {
         // Signatures should be 128 hex characters (64 bytes)
-        guard signature.count == 128 else { return false }
-        return signature.allSatisfy { $0.isHexDigit }
+        signature.isHex(length: 128)
     }
     
     /// Validates a signature format, throwing if invalid.
@@ -427,8 +423,7 @@ public enum Validation {
     ///   - expectedLength: Expected character count
     /// - Returns: True if valid
     public static func isValidHex(_ hex: String, length expectedLength: Int) -> Bool {
-        guard hex.count == expectedLength else { return false }
-        return hex.allSatisfy { $0.isHexDigit }
+        hex.isHex(length: expectedLength)
     }
     
     /// Validates a hex string, throwing if invalid
@@ -439,10 +434,7 @@ public enum Validation {
     ///   - field: Field name for error message
     /// - Throws: NostrError if invalid
     public static func validateHex(_ hex: String, length expectedLength: Int, field: String) throws {
-        guard hex.count == expectedLength else {
-            throw NostrError.invalidHex(hex: String(hex.prefix(20)) + "...", expectedLength: expectedLength)
-        }
-        guard hex.allSatisfy({ $0.isHexDigit }) else {
+        guard hex.isHex(length: expectedLength) else {
             throw NostrError.invalidHex(hex: String(hex.prefix(20)) + "...", expectedLength: expectedLength)
         }
     }
@@ -483,12 +475,34 @@ public enum Validation {
     }
 }
 
-// MARK: - Character Extensions
+// MARK: - String Extensions
 
-extension Character {
-    /// Whether this character is a valid hexadecimal digit
-    var isHexDigit: Bool {
-        return ("0"..."9").contains(self) || ("a"..."f").contains(self) || ("A"..."F").contains(self)
+extension StringProtocol {
+    /// Whether the string is made of ASCII hexadecimal digits (`0-9`, `a-f`,
+    /// `A-F`) and nothing else.
+    ///
+    /// The check runs over UTF-8 bytes, not `Character`s. A character can be
+    /// several bytes long and still look like a digit: comparing against a
+    /// range such as `"0"..."9"` accepts a digit followed by combining marks,
+    /// and the standard library's `Character.isHexDigit` accepts full-width
+    /// forms. Neither is hex on the wire, and both let a string's byte length
+    /// run far ahead of its character count.
+    var isHex: Bool {
+        utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"),
+                 UInt8(ascii: "a")...UInt8(ascii: "f"),
+                 UInt8(ascii: "A")...UInt8(ascii: "F"):
+                true
+            default:
+                false
+            }
+        }
+    }
+    
+    /// Whether the string is exactly `length` ASCII hexadecimal digits.
+    func isHex(length: Int) -> Bool {
+        utf8.count == length && isHex
     }
 }
 

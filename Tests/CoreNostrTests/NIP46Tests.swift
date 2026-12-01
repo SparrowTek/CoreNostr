@@ -83,6 +83,30 @@ struct NIP46Tests {
         #expect(NIP46.BunkerURI(from: "bunker://\(signerPubkey)") == nil)
     }
 
+    @Test("Connection URIs are refused unless the host is a public key", arguments: [
+        String(repeating: "z", count: 64),
+        String(repeating: "g", count: 63) + "0",
+        String(repeating: "a", count: 63),
+        String(repeating: "a", count: 65)
+    ])
+    func connectionURIHostValidation(host: String) {
+        #expect(NIP46.BunkerURI(from: "bunker://\(host)?relay=wss://relay.example.com&secret=abc") == nil)
+        #expect(NIP46.NostrConnectURI(from: "nostrconnect://\(host)?relay=wss://relay.example.com&secret=abc") == nil)
+    }
+
+    @Test("Connection URIs read an uppercase key as the lowercase key events carry")
+    func connectionURIHostCase() throws {
+        let bunker = try #require(
+            NIP46.BunkerURI(from: "bunker://\(signerPubkey.uppercased())?relay=wss://relay.example.com")
+        )
+        #expect(bunker.signerPubkey == signerPubkey)
+
+        let nostrConnect = try #require(
+            NIP46.NostrConnectURI(from: "nostrconnect://\(clientPubkey.uppercased())?relay=wss://relay.example.com&secret=abc")
+        )
+        #expect(nostrConnect.clientPubkey == clientPubkey)
+    }
+
     // MARK: - Permissions
 
     @Test("Permission strings parse and format symmetrically")
@@ -98,6 +122,42 @@ struct NIP46Tests {
 
         #expect(NIP46.Permission(from: "teleport") == nil)
         #expect(NIP46.formatPermissions(NIP46.parsePermissions(" sign_event:1, ping ,bogus")) == "sign_event:1,ping")
+    }
+
+    @Test("A permission with a parameter that cannot be read is refused, not widened", arguments: [
+        "sign_event:",
+        "sign_event:abc",
+        "sign_event:1x",
+        "sign_event: 1",
+        "sign_event:1.0",
+        "sign_event:+1",
+        "sign_event:-1",
+        "sign_event:1:2",
+        "sign_event:65536",
+        "sign_event:99999999999999999999999999",
+        "sign_event:\u{0661}",
+        "nip44_encrypt:1",
+        "ping:"
+    ])
+    func malformedPermissionParameter(permission: String) {
+        #expect(NIP46.Permission(from: permission) == nil)
+        #expect(NIP46.parsePermissions(permission).isEmpty)
+    }
+
+    @Test("Kind parameters cover the whole kind range")
+    func permissionKindRange() {
+        #expect(NIP46.Permission(from: "sign_event:0") == NIP46.Permission(method: .signEvent, kind: 0))
+        #expect(NIP46.Permission(from: "sign_event:65535") == NIP46.Permission(method: .signEvent, kind: 65535))
+        #expect(NIP46.Permission(from: "sign_event:007") == NIP46.Permission(method: .signEvent, kind: 7))
+    }
+
+    @Test("One unreadable permission does not take the readable ones with it")
+    func malformedPermissionInAList() {
+        let parsed = NIP46.parsePermissions("nip44_encrypt,sign_event:1x,sign_event:1,sign_event:")
+        #expect(parsed == [
+            NIP46.Permission(method: .nip44Encrypt),
+            NIP46.Permission(method: .signEvent, kind: 1)
+        ])
     }
 
     // MARK: - Requests and responses
@@ -135,5 +195,93 @@ struct NIP46Tests {
 
         #expect(!NIP46.Response.success(id: "req-2", result: "ack").isAuthChallenge)
         #expect(!NIP46.Response.failure(id: "req-3", error: "unauthorized").isAuthChallenge)
+    }
+
+    @Test("A request without params decodes as a request with none")
+    func requestWithoutParams() throws {
+        let request = try JSONDecoder().decode(NIP46.Request.self, from: Data(#"{"id":"1","method":"ping"}"#.utf8))
+        #expect(request.id == "1")
+        #expect(request.method == "ping")
+        #expect(request.params.isEmpty)
+
+        // The id and the method are still required: there is nothing to
+        // answer, or nothing to do, without them.
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(NIP46.Request.self, from: Data(#"{"method":"ping","params":[]}"#.utf8))
+        }
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(NIP46.Request.self, from: Data(#"{"id":"1","params":[]}"#.utf8))
+        }
+    }
+
+    @Test("Responses decode with a result, an error, or both")
+    func responseDecoding() throws {
+        let decoder = JSONDecoder()
+
+        let success = try decoder.decode(NIP46.Response.self, from: Data(#"{"id":"1","result":"pong"}"#.utf8))
+        #expect(success.result == "pong")
+        #expect(success.error == nil)
+
+        let failure = try decoder.decode(NIP46.Response.self, from: Data(#"{"id":"1","result":null,"error":"nope"}"#.utf8))
+        #expect(failure.result == nil)
+        #expect(failure.error == "nope")
+
+        let challenge = try decoder.decode(
+            NIP46.Response.self,
+            from: Data(#"{"id":"1","result":"auth_url","error":"https://signer.example.com/auth"}"#.utf8)
+        )
+        #expect(challenge.isAuthChallenge)
+
+        // An empty result is still a result.
+        let empty = try decoder.decode(NIP46.Response.self, from: Data(#"{"id":"1","result":""}"#.utf8))
+        #expect(empty.result == "")
+    }
+
+    @Test("A request does not decode as a response")
+    func requestIsNotAResponse() throws {
+        let request = NIP46.connectRequest(signerPubkey: signerPubkey, secret: "abc")
+        let json = try JSONEncoder().encode(request)
+
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(NIP46.Response.self, from: json)
+        }
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(NIP46.Response.self, from: Data(#"{"id":"1"}"#.utf8))
+        }
+    }
+
+    @Test("A client's own request, handed back as a response, is refused")
+    func reflectedRequestIsNotAResponse() throws {
+        let client = try KeyPair.generate()
+        let signer = try KeyPair.generate()
+        let request = try NIP46.createRequestEvent(
+            request: NIP46.connectRequest(signerPubkey: signer.publicKey, secret: "abc"),
+            signerPubkey: signer.publicKey,
+            clientKeyPair: client
+        )
+
+        // Both directions of a conversation share one NIP-44 key, so the
+        // client can decrypt what it sent. That must not make it a response.
+        #expect(throws: (any Error).self) {
+            try NIP46.parseResponseEvent(
+                event: request,
+                clientSecret: client.privateKey,
+                signerPubkey: signer.publicKey
+            )
+        }
+    }
+
+    @Test("Responses round-trip through their own encoding")
+    func responseRoundTrip() throws {
+        for response in [
+            NIP46.Response.success(id: "1", result: "ack"),
+            NIP46.Response.failure(id: "2", error: "unauthorized"),
+            NIP46.Response.authChallenge(id: "3", url: "https://signer.example.com/auth")
+        ] {
+            let decoded = try JSONDecoder().decode(NIP46.Response.self, from: JSONEncoder().encode(response))
+            #expect(decoded.id == response.id)
+            #expect(decoded.result == response.result)
+            #expect(decoded.error == response.error)
+        }
     }
 }

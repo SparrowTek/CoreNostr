@@ -61,7 +61,83 @@ struct SecurityTests {
         // Empty data
         #expect(Data().constantTimeEquals(Data()) == true)
     }
-    
+
+    @Test("Data constant-time equality across lengths that differ by more than a byte can hold",
+          arguments: [(64, 320), (0, 256), (300, 44), (1, 65_537)])
+    func testDataConstantTimeEqualityAcrossLengths(shorter: Int, longer: Int) {
+        // The two values agree on every byte they share, so only the length
+        // tells them apart.
+        let lhs = Data(repeating: 0x30, count: shorter)
+        let rhs = Data(repeating: 0x30, count: longer)
+
+        #expect(lhs.constantTimeEquals(rhs) == false)
+        #expect(rhs.constantTimeEquals(lhs) == false)
+    }
+
+    @Test("Data constant-time equality compares slices by content")
+    func testDataConstantTimeEqualityOnSlices() {
+        // A slice keeps the indices of the buffer it came from: these start at 2.
+        let slice = Data([9, 9, 1, 2, 3, 9])[2..<5]
+
+        #expect(slice.constantTimeEquals(Data([1, 2, 3])) == true)
+        #expect(Data([1, 2, 3]).constantTimeEquals(slice) == true)
+        #expect(slice.constantTimeEquals(Data([1, 2, 4])) == false)
+        #expect(slice.constantTimeEquals(Data([1, 2])) == false)
+    }
+
+    // MARK: - Event IDs From Untrusted Sources
+
+    @Test("Verifying an event with a malformed id fails instead of crashing", arguments: [
+        String(repeating: "0", count: 320),
+        // 64 characters, 320 bytes: each is a digit carrying two combining marks.
+        String(repeating: "0\u{0301}\u{0301}", count: 64),
+        String(repeating: "f", count: 100_000),
+        "not an id",
+        ""
+    ])
+    func testVerifyEventWithMalformedId(id: String) throws {
+        let event = try Self.signedEvent(replacingIdWith: id)
+
+        #expect(throws: NostrError.self) {
+            try KeyPair.verifyEvent(event)
+        }
+        #expect(throws: NostrError.self) {
+            try CoreNostr.verifyEvent(event)
+        }
+    }
+
+    @Test("An event verifies under its lowercase id only")
+    func testVerifyEventRequiresCanonicalId() throws {
+        let keyPair = try KeyPair.generate()
+        let signed = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 1, content: "hello"))
+        #expect(try KeyPair.verifyEvent(signed))
+
+        // The same hash, spelled differently. If this verified too, a relay
+        // could replay one signed event under as many ids as it liked.
+        let respelled = try Self.signedEvent(signed, replacingIdWith: signed.id.uppercased())
+        #expect(respelled.id != signed.id)
+        #expect(throws: NostrError.self) {
+            try KeyPair.verifyEvent(respelled)
+        }
+    }
+
+    /// A properly signed event whose `id` has been replaced, decoded from JSON
+    /// the way one arrives from a relay. Decoding does not validate fields, so
+    /// this is exactly what verification is handed.
+    private static func signedEvent(
+        _ event: NostrEvent? = nil,
+        replacingIdWith id: String
+    ) throws -> NostrEvent {
+        let keyPair = try KeyPair.generate()
+        let signed = try event ?? keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 1, content: "hello"))
+
+        var object = try #require(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(signed)) as? [String: Any]
+        )
+        object["id"] = id
+        return try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
     // MARK: - Secret Detection Tests
     
     @Test("Validate no secrets in strings")
