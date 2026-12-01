@@ -50,8 +50,8 @@ public extension NostrCrypto {
             p256kPublicKey = try P256K.KeyAgreement.PublicKey(dataRepresentation: compressedPubKey)
         }
 
-        let sharedSecret = try p256kPrivateKey.sharedSecretFromKeyAgreement(with: p256kPublicKey)
-        let bytes = Data(sharedSecret.bytes)
+        let sharedSecret = p256kPrivateKey.sharedSecretFromKeyAgreement(with: p256kPublicKey)
+        let bytes = sharedSecret.withUnsafeBytes { Data($0) }
 
         switch bytes.count {
         case 32:

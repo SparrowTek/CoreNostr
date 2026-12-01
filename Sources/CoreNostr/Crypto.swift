@@ -47,8 +47,7 @@ public struct KeyPair: Sendable, Codable {
         }
         
         let p256kPrivateKey = try P256K.Schnorr.PrivateKey(dataRepresentation: privateKeyData)
-        let publicKeyData = Data(p256kPrivateKey.xonly.bytes)
-        self.publicKey = publicKeyData.hex
+        self.publicKey = p256kPrivateKey.xonly.dataRepresentation.hex
     }
     
     /// Generates a new random KeyPair.
@@ -96,17 +95,27 @@ public struct KeyPair: Sendable, Codable {
     ///   - data: The original data that was signed
     ///   - publicKey: The public key to verify against
     /// - Returns: `true` if the signature is valid, `false` otherwise
-    /// - Throws: ``NostrError/cryptographyError(_:)`` if verification fails
+    /// - Throws: ``NostrError/invalidPublicKey(reason:)`` if `publicKey` is malformed or is
+    ///   not the x-coordinate of a point on the curve;
+    ///   ``NostrError/cryptographyError(operation:reason:)`` if the inputs cannot be decoded
     public static func verify(signature: Signature, data: Data, publicKey: PublicKey) throws -> Bool {
         try Validation.validatePublicKey(publicKey)
         try Validation.validateSignature(signature)
-        
+
         guard let publicKeyData = Data(hex: publicKey),
               let signatureData = Data(hex: signature) else {
             throw NostrError.cryptographyError(operation: .verification, reason: "Invalid hexadecimal format for key or signature")
         }
-        
-        let p256kPublicKey = P256K.Schnorr.XonlyKey(dataRepresentation: publicKeyData)
+
+        // An x-only key is validated against the curve when it is built, so a
+        // well-formed hex string can still be rejected here. Relays can send
+        // such keys, which makes this a reachable failure rather than a bug.
+        let p256kPublicKey: P256K.Schnorr.XonlyKey
+        do {
+            p256kPublicKey = try P256K.Schnorr.XonlyKey(dataRepresentation: publicKeyData)
+        } catch {
+            throw NostrError.invalidPublicKey(reason: "Not the x-coordinate of a point on the secp256k1 curve")
+        }
         let schnorrSignature = try P256K.Schnorr.SchnorrSignature(dataRepresentation: signatureData)
         
         let digest = SHA256.hash(data: data)

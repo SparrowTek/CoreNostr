@@ -15,44 +15,49 @@ struct PlatformCompatibilityTests {
         let publicKey = privateKey.xonly
         
         #expect(privateKey.dataRepresentation.count == 32)
-        #expect(publicKey.bytes.count == 32)
+        #expect(publicKey.dataRepresentation.count == 32)
     }
-    
+
     @Test("P256K Schnorr signing and verification")
     func testP256KSchnorrSigningVerification() throws {
         let privateKey = try P256K.Schnorr.PrivateKey()
         let publicKey = privateKey.xonly
-        
-        let message = "Test message for P256K".data(using: .utf8)!
-        
-        // Sign
-        let signature = try privateKey.signature(for: message)
-        
-        // Verify
-        let isValid = publicKey.isValidSignature(signature, for: message)
-        #expect(isValid == true)
-        
-        // Verify with wrong message should fail
-        let wrongMessage = "Wrong message".data(using: .utf8)!
-        let isInvalid = publicKey.isValidSignature(signature, for: wrongMessage)
-        #expect(isInvalid == false)
+
+        // Nostr signs the 32-byte SHA-256 of the serialized event (its id),
+        // which is BIP-340's fixed-size message case.
+        let message = Data(CryptoKit.SHA256.hash(data: Data("Test message for P256K".utf8)))
+        let signature = try privateKey.signature(message: message)
+        #expect(publicKey.isValid(signature, for: message))
+
+        // The same signature must not verify for a different message.
+        let wrongMessage = Data(CryptoKit.SHA256.hash(data: Data("Wrong message".utf8)))
+        #expect(!publicKey.isValid(signature, for: wrongMessage))
+
+        // Anything other than 32 bytes is refused rather than signed.
+        #expect(throws: (any Error).self) {
+            try privateKey.signature(message: Data("too short".utf8))
+        }
     }
-    
+
     @Test("P256K KeyAgreement ECDH")
     func testP256KKeyAgreementECDH() throws {
         // Generate two key pairs
         let alicePrivate = try P256K.KeyAgreement.PrivateKey()
         let alicePublic = alicePrivate.publicKey
-        
+
         let bobPrivate = try P256K.KeyAgreement.PrivateKey()
         let bobPublic = bobPrivate.publicKey
-        
+
         // Compute shared secrets
-        let aliceShared = try alicePrivate.sharedSecretFromKeyAgreement(with: bobPublic)
-        let bobShared = try bobPrivate.sharedSecretFromKeyAgreement(with: alicePublic)
-        
+        let aliceShared = alicePrivate.sharedSecretFromKeyAgreement(with: bobPublic)
+        let bobShared = bobPrivate.sharedSecretFromKeyAgreement(with: alicePublic)
+
         // Shared secrets should be equal
-        #expect(Data(aliceShared.bytes) == Data(bobShared.bytes))
+        #expect(aliceShared == bobShared)
+
+        // The default format is the compressed point: a parity byte plus the
+        // 32-byte x-coordinate that NIP-04 and NIP-44 key off.
+        #expect(aliceShared.withUnsafeBytes { $0.count } == 33)
     }
     
     // MARK: - CoreNostr Integration with P256K
@@ -63,17 +68,16 @@ struct PlatformCompatibilityTests {
         let keyPair = try KeyPair.generate()
         
         // Verify the keys are valid P256K keys
-        let privateKeyData = Data(hex: keyPair.privateKey)!
-        let publicKeyData = Data(hex: keyPair.publicKey)!
-        
+        let privateKeyData = try #require(Data(hex: keyPair.privateKey))
+        let publicKeyData = try #require(Data(hex: keyPair.publicKey))
+
         #expect(privateKeyData.count == 32)
         #expect(publicKeyData.count == 32)
-        
+
         // Verify we can recreate P256K keys from the data
         let p256kPrivate = try P256K.Schnorr.PrivateKey(dataRepresentation: privateKeyData)
-        let p256kPublicBytes = p256kPrivate.xonly.bytes
-        
-        #expect(Data(p256kPublicBytes) == publicKeyData)
+
+        #expect(p256kPrivate.xonly.dataRepresentation == publicKeyData)
     }
     
     @Test("Event signing compatibility with P256K")
@@ -91,18 +95,51 @@ struct PlatformCompatibilityTests {
         // Sign the event
         let signedEvent = try keyPair.signEvent(event)
         
-        // Verify using P256K directly
-        let serialized = signedEvent.serializedForSigning()
-        let eventData = Data(serialized.utf8)
-        
-        let publicKeyData = Data(hex: signedEvent.pubkey)!
-        let signatureData = Data(hex: signedEvent.sig)!
-        
-        let p256kPublicKey = P256K.Schnorr.XonlyKey(dataRepresentation: publicKeyData)
+        // Verify using P256K directly. Per NIP-01 the signature covers the
+        // event id — the SHA-256 of the serialized event — so the id bytes
+        // are the message, with no CoreNostr code on this side of the check.
+        let eventID = try #require(Data(hex: signedEvent.id))
+        let publicKeyData = try #require(Data(hex: signedEvent.pubkey))
+        let signatureData = try #require(Data(hex: signedEvent.sig))
+
+        let p256kPublicKey = try P256K.Schnorr.XonlyKey(dataRepresentation: publicKeyData)
         let p256kSignature = try P256K.Schnorr.SchnorrSignature(dataRepresentation: signatureData)
-        
-        let isValid = p256kPublicKey.isValidSignature(p256kSignature, for: eventData)
-        #expect(isValid == true)
+
+        #expect(p256kPublicKey.isValid(p256kSignature, for: eventID))
+    }
+
+    @Test("Verification rejects a public key that is not on the curve")
+    func testVerifyRejectsOffCurvePublicKey() throws {
+        // BIP-340 test vector 5: a well-formed 32-byte x-coordinate with no
+        // point on secp256k1. A relay can put any 64 hex characters in an
+        // event's `pubkey`, so this has to fail cleanly.
+        let offCurvePublicKey = "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34"
+        let signature = "6cff5c3ba86c69ea4b7376f31a9bcb4f74c1976089b2d9963da2e5543e177769"
+            + "69e89b4c5564d00349106b8497785dd7d1d713a8ae82b32fa79d5f7fc407d39b"
+
+        #expect(throws: NostrError.self) {
+            try KeyPair.verify(
+                signature: signature,
+                data: Data("any message".utf8),
+                publicKey: offCurvePublicKey
+            )
+        }
+
+        // The same key on an event whose id is otherwise correct reaches the
+        // signature check and is refused there.
+        let unsigned = NostrEvent(pubkey: offCurvePublicKey, kind: 1, content: "forged")
+        let event = try NostrEvent(
+            id: unsigned.calculateId(),
+            pubkey: unsigned.pubkey,
+            createdAt: unsigned.createdAt,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: unsigned.content,
+            sig: signature
+        )
+        #expect(throws: NostrError.self) {
+            try KeyPair.verifyEvent(event)
+        }
     }
     
     // MARK: - Platform-Specific Features
