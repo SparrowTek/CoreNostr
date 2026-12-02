@@ -297,7 +297,8 @@ private func normalizeURL(_ url: URL) -> String {
     var normalized = normalizedURL.absoluteString
     
     // Remove trailing slash from path (but not if it's just the root "/")
-    if normalized.hasSuffix("/") && normalized != components.scheme! + "://" + (components.host ?? "") + "/" {
+    let root = "\(components.scheme ?? "")://\(components.host ?? "")/"
+    if normalized.hasSuffix("/") && normalized != root {
         normalized = String(normalized.dropLast())
     }
     

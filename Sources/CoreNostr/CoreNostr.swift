@@ -73,14 +73,22 @@ public struct CoreNostr {
     
     /// Verifies the signature and ID of a NOSTR event.
     ///
+    /// This is the cryptographic check and nothing more: that the id is the
+    /// hash of the event's contents, and that the signature over it was made
+    /// by the key the event names. It says who wrote the event, not whether
+    /// the event is one this library would have written. An event from years
+    /// ago is as authentic as one from today, and so is one of a kind, or
+    /// with tags, this library knows nothing about.
+    ///
+    /// The rules an event should meet before it is published are a different
+    /// question; see ``Validation/validateNostrEvent(_:)``.
+    ///
     /// - Parameter event: The event to verify
     /// - Returns: `true` if the event is valid, `false` otherwise
-    /// - Throws: ``NostrError/invalidEvent(reason:)`` if the event ID is invalid
+    /// - Throws: ``NostrError/invalidEventId(expected:actual:)`` if the event ID is not the hash of its contents
     /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if verification fails
     public static func verifyEvent(_ event: NostrEvent) throws -> Bool {
-        // Validate event structure first
-        try Validation.validateNostrEvent(event)
-        return try KeyPair.verifyEvent(event)
+        try KeyPair.verifyEvent(event)
     }
     
     /// Creates a text note event with optional reply and mention tags.

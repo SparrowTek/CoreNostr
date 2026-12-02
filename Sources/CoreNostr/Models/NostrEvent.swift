@@ -149,10 +149,7 @@ public struct NostrEvent: Codable, Hashable, Sendable {
     ///
     /// - Returns: 64-character hexadecimal event ID
     public func calculateId() -> EventID {
-        let serialized = serializedForSigning()
-        let data = Data(serialized.utf8)
-        let hash = SHA256.hash(data: data)
-        return hash.compactMap { String(format: "%02x", $0) }.joined()
+        Data(SHA256.hash(data: Data(serializedForSigning().utf8))).hex
     }
     
     /// Creates a new event with the provided signature and calculated ID.

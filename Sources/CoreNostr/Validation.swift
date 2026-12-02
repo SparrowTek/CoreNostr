@@ -130,7 +130,18 @@ public enum Validation {
         }
     }
     
+    /// Kinds whose `e` and `p` tags are known to carry a relay hint in third
+    /// place: text notes (NIP-10), follow lists (NIP-02), reposts (NIP-18),
+    /// reactions (NIP-25) and comments (NIP-22).
+    ///
+    /// Other kinds put other things there — the type of a report (NIP-56),
+    /// a member's role (NIP-29) — so nothing is assumed about them.
+    private static let kindsWithRelayHints: Set<Int> = [1, 3, 6, 7, 16, 1111]
+
     /// Validates tag schema based on event kind
+    ///
+    /// Only what is known to hold for the kind is checked. A tag layout this
+    /// library does not know is left alone rather than refused.
     ///
     /// - Parameters:
     ///   - tags: The tags to validate
@@ -156,12 +167,16 @@ public enum Validation {
                     throw NostrError.invalidTag(tag: tag, reason: "Invalid event ID in 'e' tag: \(eventId)")
                 }
                 // Optional relay URL at index 2
-                if tag.count > 2 && !tag[2].isEmpty {
+                if kindsWithRelayHints.contains(kind) && tag.count > 2 && !tag[2].isEmpty {
                     try validateRelayURL(tag[2])
                 }
-                // Optional marker at index 3 (reply, root, mention)
-                if tag.count > 3 {
-                    let validMarkers = ["reply", "root", "mention"]
+                // Optional marker at index 3 (reply, root, mention), which is
+                // how NIP-10 lays out the tag in a text note. It is empty
+                // when the tag goes on to name the author in fifth place
+                // without marking the event. Other kinds use the position
+                // differently: comments and reactions put the author there.
+                if kind == 1 && tag.count > 3 {
+                    let validMarkers = ["", "reply", "root", "mention"]
                     guard validMarkers.contains(tag[3]) else {
                         throw NostrError.invalidTag(tag: tag, reason: "Invalid marker '\(tag[3])' in 'e' tag")
                     }
@@ -175,10 +190,10 @@ public enum Validation {
                 guard isValidPublicKey(pubkey) else {
                     throw NostrError.invalidTag(tag: tag, reason: "Invalid public key in 'p' tag: \(pubkey)")
                 }
-                // Optional third field - could be relay URL or other data depending on context
-                // For NIP-56 reports (kind 1984), the third field is the report type, not a relay URL
-                if tag.count > 2 && !tag[2].isEmpty && kind != 1984 {
-                    // Only validate as relay URL if not a report event
+                // Optional third field - a relay URL in the kinds that are
+                // known to put one there, and something else in others (the
+                // report type in a NIP-56 report, a role in a NIP-29 group).
+                if kindsWithRelayHints.contains(kind) && tag.count > 2 && !tag[2].isEmpty {
                     try validateRelayURL(tag[2])
                 }
                 
@@ -186,10 +201,12 @@ public enum Validation {
                 guard tag.count >= 2 else {
                     throw NostrError.invalidTag(tag: tag, reason: "Address tag 'a' requires coordinate")
                 }
-                // Format: kind:pubkey:d-tag
+                // Format: kind:pubkey:d-tag. The identifier may be empty —
+                // a replaceable event has none, and its coordinate ends in
+                // the colon — and may itself contain colons.
                 let coordinate = tag[1]
-                let parts = coordinate.split(separator: ":", maxSplits: 2)
-                guard parts.count == 3 else {
+                let parts = coordinate.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+                guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty else {
                     throw NostrError.invalidTag(tag: tag, reason: "Invalid coordinate format in 'a' tag")
                 }
                 
@@ -304,20 +321,20 @@ public enum Validation {
         return kind >= 0 && kind <= 65535
     }
     
-    /// Gets the event kind range type.
+    /// Gets the event kind range type, which is how relays treat events of
+    /// the kind (NIP-01).
     ///
     /// - Parameter kind: The event kind
-    /// - Returns: The range type
+    /// - Returns: The range type, or ``EventKindRange/unknown`` for a kind
+    ///   NIP-01 puts in none of them
     public static func eventKindRange(_ kind: Int) -> EventKindRange {
         switch kind {
-        case 0..<1000:
-            return .regular
-        case 1000..<10000:
+        case 0, 3, 10000..<20000:
             return .replaceable
-        case 10000..<20000:
-            return .ephemeral
+        case 1, 2, 4..<45, 1000..<10000:
+            return .regular
         case 20000..<30000:
-            return .parameterizedReplaceable
+            return .ephemeral
         case 30000..<40000:
             return .parameterizedReplaceable
         default:
@@ -327,9 +344,14 @@ public enum Validation {
     
     /// Event kind range types
     public enum EventKindRange: Sendable {
+        /// Every event is kept.
         case regular
+        /// Only the newest event of the kind by each author is kept.
         case replaceable
+        /// Events are passed on to subscribers and not kept.
         case ephemeral
+        /// Addressable: only the newest event of the kind by each author
+        /// for each `d` tag value is kept.
         case parameterizedReplaceable
         case unknown
     }

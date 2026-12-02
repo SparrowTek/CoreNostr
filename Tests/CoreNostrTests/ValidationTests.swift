@@ -512,4 +512,154 @@ struct ValidationTests {
         #expect(filter.since != nil)
         #expect(filter.limit == 100)
     }
+
+    // MARK: - Verifying is not validating
+
+    /// Signed events of the kinds and shapes other clients publish, which
+    /// this library's own rules for composing events do not all allow.
+    static let unusualButAuthentic: [(label: String, kind: Int, age: TimeInterval, tags: [[String]])] = {
+        let id = String(repeating: "ab", count: 32)
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        return [
+            ("a note from three years ago", 1, 3 * 365 * 86_400, []),
+            ("a reply that names the author without a marker (NIP-10)", 1, 0, [["e", id, "wss://relay.example.com", "", key]]),
+            ("a comment, with the author after the relay (NIP-22)", 1111, 0, [["e", id, "wss://relay.example.com", key]]),
+            ("a report, with its type after the id (NIP-56)", 1984, 0, [["e", id, "spam"], ["p", key, "spam"]]),
+            ("a group's admins, with roles (NIP-29)", 39001, 0, [["d", "group"], ["p", key, "ceo"]]),
+            ("an addressable event without a d tag", 30023, 0, []),
+            ("a reference to a replaceable event", 1, 0, [["a", "10002:\(key):"]]),
+            ("an old direct message to two keys", 4, 0, [["p", key], ["p", key]])
+        ]
+    }()
+
+    @Test(
+        "An authentic event verifies whatever its age, kind or tags",
+        arguments: unusualButAuthentic.indices
+    )
+    func testVerificationIsOnlyCryptographic(index: Int) throws {
+        let sample = Self.unusualButAuthentic[index]
+        let keyPair = try KeyPair.generate()
+        let event = try keyPair.signEvent(NostrEvent(
+            pubkey: keyPair.publicKey,
+            createdAt: Date().addingTimeInterval(-sample.age),
+            kind: sample.kind,
+            tags: sample.tags,
+            content: sample.label
+        ))
+
+        // Who wrote an event does not depend on when, or on whether this
+        // library would have written it that way.
+        #expect(try CoreNostr.verifyEvent(event), "\(sample.label)")
+        #expect(try KeyPair.verifyEvent(event))
+    }
+
+    @Test("Verification still refuses an event that was altered")
+    func testVerificationRefusesAlteredEvents() throws {
+        let keyPair = try KeyPair.generate()
+        let event = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 1, content: "as written"))
+        let altered = try NostrEvent(
+            id: event.id,
+            pubkey: event.pubkey,
+            createdAt: event.createdAt,
+            kind: event.kind,
+            tags: event.tags,
+            content: "as altered",
+            sig: event.sig
+        )
+        let stranger = try KeyPair.generate()
+        let unsigned = NostrEvent(pubkey: stranger.publicKey, kind: 1, content: "as written")
+        let misattributed = try NostrEvent(
+            id: unsigned.calculateId(),
+            pubkey: unsigned.pubkey,
+            createdAt: unsigned.createdAt,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: unsigned.content,
+            sig: event.sig
+        )
+
+        #expect(throws: NostrError.self) { try CoreNostr.verifyEvent(altered) }
+        #expect(try CoreNostr.verifyEvent(misattributed) == false)
+    }
+
+    // MARK: - Tag layouts
+
+    @Test("Tag layouts that other NIPs define are not refused when composing")
+    func testTagLayoutsOfOtherKinds() throws {
+        let id = String(repeating: "ab", count: 32)
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+        // NIP-10: an empty marker, so that the author can follow it.
+        try Validation.validateTagSchema(tags: [["e", id, "", "", key]], for: 1)
+        try Validation.validateTagSchema(tags: [["e", id, "wss://relay.example.com", "root", key]], for: 1)
+        // NIP-22 and NIP-25: the author where a note has its marker.
+        try Validation.validateTagSchema(tags: [["e", id, "wss://relay.example.com", key]], for: 1111)
+        try Validation.validateTagSchema(tags: [["e", id, "wss://relay.example.com", key]], for: 7)
+        // NIP-56: the report type where a note has a relay.
+        try Validation.validateTagSchema(tags: [["e", id, "spam"], ["p", key, "impersonation"]], for: 1984)
+        // NIP-29: a role where a note has a relay.
+        try Validation.validateTagSchema(tags: [["d", "group"], ["p", key, "moderator"]], for: 39001)
+        // A coordinate with an empty identifier, and one whose identifier
+        // has colons in it.
+        try Validation.validateTagSchema(tags: [["a", "10002:\(key):"]], for: 1)
+        try Validation.validateTagSchema(tags: [["a", "30023:\(key):2026:12:01"]], for: 1)
+    }
+
+    @Test("What is known about a kind's tags is still enforced")
+    func testKnownTagLayoutsAreEnforced() {
+        let id = String(repeating: "ab", count: 32)
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+        // A marker that is none of NIP-10's.
+        #expect(throws: NostrError.self) {
+            try Validation.validateTagSchema(tags: [["e", id, "", "quote"]], for: 1)
+        }
+        // A pet name where the relay belongs, in a follow list.
+        #expect(throws: NostrError.self) {
+            try Validation.validateTagSchema(tags: [["p", key, "alice"]], for: 3)
+        }
+        #expect(throws: NostrError.self) {
+            try Validation.validateTagSchema(tags: [["e", id, "https://not-a-relay.example.com"]], for: 1)
+        }
+        // Coordinates missing a part.
+        for coordinate in ["30023", "30023:\(key)", ":\(key):article", "30023::article"] {
+            #expect(throws: NostrError.self, "\(coordinate)") {
+                try Validation.validateTagSchema(tags: [["a", coordinate]], for: 1)
+            }
+        }
+    }
+
+    // MARK: - Kind ranges
+
+    @Test(
+        "Kinds are classed as NIP-01 classes them",
+        arguments: [
+            (0, Validation.EventKindRange.replaceable),
+            (1, .regular),
+            (2, .regular),
+            (3, .replaceable),
+            (4, .regular),
+            (7, .regular),
+            (44, .regular),
+            (45, .unknown),
+            (999, .unknown),
+            (1000, .regular),
+            (1984, .regular),
+            (9999, .regular),
+            (10000, .replaceable),
+            (10002, .replaceable),
+            (19999, .replaceable),
+            (20000, .ephemeral),
+            (24133, .ephemeral),
+            (29999, .ephemeral),
+            (30000, .parameterizedReplaceable),
+            (30023, .parameterizedReplaceable),
+            (39999, .parameterizedReplaceable),
+            (40000, .unknown),
+            (-1, .unknown)
+        ]
+    )
+    func testEventKindRange(kind: Int, expected: Validation.EventKindRange) {
+        #expect(Validation.eventKindRange(kind) == expected)
+    }
 }

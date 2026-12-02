@@ -358,4 +358,39 @@ struct SecurityTests {
             #expect(!errorMessage.contains(keyPair.publicKey))
         }
     }
+
+    @Test("A SecureString's value does not come out however it is printed")
+    func testSecureStringNeverPrintsItsValue() {
+        struct Login {
+            let user: String
+            let secret: SecureString
+        }
+        let nsec = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5"
+        let secret = SecureString(nsec)
+        
+        var dumped = ""
+        dump(secret, to: &dumped)
+        dump(Login(user: "alice", secret: secret), to: &dumped)
+        
+        let printed = [
+            "\(secret)",
+            String(describing: secret),
+            String(reflecting: secret),
+            "\(Login(user: "alice", secret: secret))",
+            String(reflecting: Login(user: "alice", secret: secret)),
+            "\([secret])",
+            "\(Optional(secret) as Any)",
+            "\(["key": secret])",
+            dumped
+        ]
+        
+        for text in printed {
+            #expect(!text.contains(nsec), "\(text)")
+            #expect(!text.contains("nsec1"), "\(text)")
+        }
+        #expect("\(secret)" == "[SECURE_STRING]")
+        #expect(Mirror(reflecting: secret).children.isEmpty)
+        // It is still there for whoever asks.
+        #expect(secret.unsafeValue() == nsec)
+    }
 }

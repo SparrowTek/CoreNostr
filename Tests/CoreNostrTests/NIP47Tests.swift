@@ -336,4 +336,73 @@ struct NIP47Tests {
         let nested = try JSONEncoder().encode(AnyCodable(AnyCodable("x")))
         #expect(String(decoding: nested, as: UTF8.self) == #""x""#)
     }
+
+    // MARK: - Info event
+
+    @Test("An info event's extensions are read from its tag")
+    func testInfoExtensions() throws {
+        let info = try #require(NWCInfo(
+            content: "pay_invoice get_balance",
+            tags: [["encryption", "nip44_v2 nip04"], ["notifications", "payment_received"], ["extensions", "02 03 04"]]
+        ))
+
+        #expect(info.extensions == ["02", "03", "04"])
+        #expect(info.methods == [.payInvoice, .getBalance])
+        #expect(info.encryptionSchemes == [.nip44, .nip04])
+        #expect(info.notifications == [.paymentReceived])
+
+        // And written back the same way.
+        #expect(info.toTags().contains(["extensions", "02 03 04"]))
+        let reparsed = try #require(NWCInfo(content: info.toContent(), tags: info.toTags()))
+        #expect(reparsed.extensions == info.extensions)
+
+        let none = try #require(NWCInfo(content: "pay_invoice", tags: []))
+        #expect(none.extensions.isEmpty)
+        #expect(!none.toTags().contains { $0.first == "extensions" })
+    }
+
+    @Test("A wallet with no encryption tag speaks NIP-04; one that names only unknown schemes does not")
+    func testEncryptionTagFallback() throws {
+        // No tag at all: the wallet predates it.
+        let legacy = try #require(NWCInfo(content: "pay_invoice", tags: []))
+        #expect(legacy.encryptionSchemes == [.nip04])
+
+        // A tag naming something this library does not know. Assuming NIP-04
+        // here would send the wallet requests it has said it cannot read.
+        let unknown = try #require(NWCInfo(content: "pay_invoice", tags: [["encryption", "nip99_v1"]]))
+        #expect(unknown.encryptionSchemes.isEmpty)
+
+        let mixed = try #require(NWCInfo(content: "pay_invoice", tags: [["encryption", "nip99_v1 nip44_v2"]]))
+        #expect(mixed.encryptionSchemes == [.nip44])
+    }
+
+    @Test("Capabilities stored before extensions were recorded still decode")
+    func testStoredInfoWithoutExtensions() throws {
+        // What `JSONEncoder` wrote for an `NWCInfo` before the field existed.
+        let stored = Data(#"{"methods":["pay_invoice","get_balance"],"notifications":["payment_received"],"encryptionSchemes":["nip44_v2"]}"#.utf8)
+
+        let info = try JSONDecoder().decode(NWCInfo.self, from: stored)
+        #expect(info.methods == [.payInvoice, .getBalance])
+        #expect(info.notifications == [.paymentReceived])
+        #expect(info.encryptionSchemes == [.nip44])
+        #expect(info.extensions.isEmpty)
+
+        let current = NWCInfo(methods: [.payInvoice], extensions: ["02", "05"])
+        let roundTripped = try JSONDecoder().decode(NWCInfo.self, from: JSONEncoder().encode(current))
+        #expect(roundTripped.extensions == ["02", "05"])
+    }
+
+    @Test("An info event is built with the extensions it is given")
+    func testInfoEventExtensions() throws {
+        let wallet = try KeyPair.generate()
+        let event = try NostrEvent.nwcInfo(
+            methods: [.payInvoice],
+            extensions: ["05", "02"],
+            pubkey: wallet.publicKey,
+            privkey: wallet.privateKey
+        )
+
+        #expect(event.tags.contains(["extensions", "02 05"]))
+        #expect(try KeyPair.verifyEvent(event))
+    }
 }

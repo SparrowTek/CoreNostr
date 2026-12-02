@@ -266,4 +266,90 @@ struct NIP09Tests {
     func testEventKindDeletion() {
         #expect(EventKind.deletion.rawValue == 5)
     }
+
+    // MARK: - Whose request counts
+    
+    private func note(_ content: String, by author: KeyPair, kind: Int = 1, tags: [[String]] = [], age: TimeInterval = 600) throws -> NostrEvent {
+        try author.signEvent(NostrEvent(
+            pubkey: author.publicKey,
+            createdAt: Date().addingTimeInterval(-age),
+            kind: kind,
+            tags: tags,
+            content: content
+        ))
+    }
+    
+    @Test("Only its author's request deletes an event")
+    func testDeletionRequestsCountForTheirAuthorsEvents() throws {
+        let mine = try note("mine", by: keyPair)
+        var tracker = DeletionTracker()
+        
+        // Anyone can publish a request naming any event.
+        tracker.processDeletionEvent(try CoreNostr.createDeletionEvent(for: mine.id, reason: "I don't like it", keyPair: otherKeyPair))
+        
+        #expect(tracker.isDeleted(mine) == false)
+        #expect(tracker.deletionInfo(for: mine) == nil)
+        // All that can be said without the event is that someone asked.
+        #expect(tracker.isDeleted(mine.id))
+    }
+    
+    @Test("A stranger's request does not stand in the way of the author's", arguments: [true, false])
+    func testAuthorsRequestIsNotShadowed(strangerFirst: Bool) throws {
+        let mine = try note("mine", by: keyPair)
+        let strangers = try CoreNostr.createDeletionEvent(for: mine.id, reason: "not mine to delete", keyPair: otherKeyPair)
+        let authors = try CoreNostr.createDeletionEvent(for: mine.id, reason: "posted by mistake", keyPair: keyPair)
+        var tracker = DeletionTracker()
+        
+        for request in strangerFirst ? [strangers, authors] : [authors, strangers] {
+            tracker.processDeletionEvent(request)
+            // A relay sending the same request twice changes nothing.
+            tracker.processDeletionEvent(request)
+        }
+        
+        #expect(tracker.isDeleted(mine))
+        #expect(tracker.deletionInfo(for: mine)?.deletionEventId == authors.id)
+        #expect(tracker.deletionInfo(for: mine)?.reason == "posted by mistake")
+    }
+    
+    @Test("A request by coordinate deletes its author's versions up to when it was made")
+    func testDeletionByCoordinate() throws {
+        let coordinate = "30023:\(keyPair.publicKey):my-article"
+        let old = try note("first version", by: keyPair, kind: 30023, tags: [["d", "my-article"]], age: 3_600)
+        let republished = try note("written again later", by: keyPair, kind: 30023, tags: [["d", "my-article"]], age: -60)
+        let other = try note("another article", by: keyPair, kind: 30023, tags: [["d", "other"]], age: 3_600)
+        let request = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 5, tags: [["a", coordinate]], content: "retracted"))
+        // Someone else naming my coordinate.
+        let strangers = try otherKeyPair.signEvent(NostrEvent(pubkey: otherKeyPair.publicKey, kind: 5, tags: [["a", "30023:\(keyPair.publicKey):other"]], content: ""))
+        
+        var tracker = DeletionTracker()
+        tracker.processDeletionEvent(request)
+        tracker.processDeletionEvent(strangers)
+        
+        #expect(request.deletedEventCoordinates == [coordinate])
+        #expect(tracker.isDeleted(old))
+        #expect(tracker.deletionInfo(for: old)?.reason == "retracted")
+        // Published after the request: a new article under the old name.
+        #expect(tracker.isDeleted(republished) == false)
+        #expect(tracker.isDeleted(other) == false)
+        // A request is not itself something that can be deleted.
+        #expect(tracker.isDeleted(request) == false)
+        
+        tracker.clear()
+        #expect(tracker.isDeleted(old) == false)
+    }
+    
+    @Test("The reason for a deletion is read from where other clients put it")
+    func testDeletionReasonIsTheContent() throws {
+        // As NIP-09 has it: the reason is the content, and there is no tag.
+        let request = try keyPair.signEvent(NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: 5,
+            tags: [["e", String(repeating: "ab", count: 32)]],
+            content: "posted by mistake"
+        ))
+        let silent = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 5, tags: [["e", String(repeating: "ab", count: 32)]], content: ""))
+        
+        #expect(request.deletionReason == "posted by mistake")
+        #expect(silent.deletionReason == nil)
+    }
 }

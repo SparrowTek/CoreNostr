@@ -201,13 +201,91 @@ public struct RetentionPolicy: Codable, Sendable {
     /// Number of events to retain
     public let count: Int?
     
-    /// Event kinds this policy applies to
+    /// Event kinds this policy applies to, as far as they are named one by
+    /// one. See also ``kindRanges``.
     public let kinds: [Int]?
     
-    public init(time: Int? = nil, count: Int? = nil, kinds: [Int]? = nil) {
+    /// Ranges of event kinds this policy applies to, both ends included. A
+    /// relay information document lists them among the kinds, as pairs:
+    /// `"kinds": [0, 1, [5, 7], [40, 49]]`.
+    public let kindRanges: [ClosedRange<Int>]?
+    
+    public init(time: Int? = nil, count: Int? = nil, kinds: [Int]? = nil, kindRanges: [ClosedRange<Int>]? = nil) {
         self.time = time
         self.count = count
         self.kinds = kinds
+        self.kindRanges = kindRanges
+    }
+    
+    /// Whether the policy applies to events of `kind`. A policy that names
+    /// no kinds applies to all of them.
+    public func applies(toKind kind: Int) -> Bool {
+        guard kinds != nil || kindRanges != nil else { return true }
+        return kinds?.contains(kind) == true || kindRanges?.contains { $0.contains(kind) } == true
+    }
+    
+    private enum CodingKeys: String, CodingKey {
+        case time, count, kinds
+    }
+    
+    /// A kind, or a range of kinds written as its two ends.
+    private enum KindEntry: Decodable {
+        case kind(Int)
+        case range(ClosedRange<Int>)
+        case unreadable
+        
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let kind = try? container.decode(Int.self) {
+                self = .kind(kind)
+            } else if let ends = try? container.decode([Int].self), ends.count == 2, ends[0] <= ends[1] {
+                self = .range(ends[0]...ends[1])
+            } else {
+                // Something this version has no reading of. It is passed
+                // over: one odd entry is no reason to know nothing about
+                // the relay at all.
+                self = .unreadable
+            }
+        }
+    }
+    
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        time = try? container.decodeIfPresent(Int.self, forKey: .time)
+        count = try? container.decodeIfPresent(Int.self, forKey: .count)
+        
+        guard let entries = try? container.decodeIfPresent([KindEntry].self, forKey: .kinds) else {
+            kinds = nil
+            kindRanges = nil
+            return
+        }
+        
+        var kinds: [Int] = []
+        var ranges: [ClosedRange<Int>] = []
+        for entry in entries {
+            switch entry {
+            case .kind(let kind): kinds.append(kind)
+            case .range(let range): ranges.append(range)
+            case .unreadable: break
+            }
+        }
+        self.kinds = kinds
+        self.kindRanges = ranges.isEmpty ? nil : ranges
+    }
+    
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(time, forKey: .time)
+        try container.encodeIfPresent(count, forKey: .count)
+        
+        guard kinds != nil || kindRanges != nil else { return }
+        var entries = container.nestedUnkeyedContainer(forKey: .kinds)
+        for kind in kinds ?? [] {
+            try entries.encode(kind)
+        }
+        for range in kindRanges ?? [] {
+            try entries.encode([range.lowerBound, range.upperBound])
+        }
     }
 }
 

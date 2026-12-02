@@ -99,6 +99,12 @@ public struct KeyPair: Sendable, Codable {
     ///   not the x-coordinate of a point on the curve;
     ///   ``NostrError/cryptographyError(operation:reason:)`` if the inputs cannot be decoded
     public static func verify(signature: Signature, data: Data, publicKey: PublicKey) throws -> Bool {
+        try verify(signature: signature, digest: SHA256.hash(data: data), publicKey: publicKey)
+    }
+
+    /// Verifies a Schnorr signature over a message that has been hashed
+    /// already.
+    private static func verify(signature: Signature, digest: HashDigest, publicKey: PublicKey) throws -> Bool {
         try Validation.validatePublicKey(publicKey)
         try Validation.validateSignature(signature)
 
@@ -118,7 +124,6 @@ public struct KeyPair: Sendable, Codable {
         }
         let schnorrSignature = try P256K.Schnorr.SchnorrSignature(dataRepresentation: signatureData)
         
-        let digest = SHA256.hash(data: data)
         return p256kPublicKey.isValidSignature(schnorrSignature, for: digest)
     }
     
@@ -131,22 +136,23 @@ public struct KeyPair: Sendable, Codable {
     /// - Throws: ``NostrError/invalidEvent(reason:)`` if the event ID is invalid
     /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if verification fails
     public static func verifyEvent(_ event: NostrEvent) throws -> Bool {
-        let serializedEvent = event.serializedForSigning()
-        let eventData = Data(serializedEvent.utf8)
+        // The id is the hash of the event's serialization, and the signature
+        // is made over that same hash, so one serialization and one hash
+        // serve both checks. This runs for every event a relay sends.
+        let digest: HashDigest = SHA256.hash(data: Data(event.serializedForSigning().utf8))
         
         // Verify the event ID matches using constant-time comparison. The id
         // has to be spelled the one way NIP-01 defines, lowercase hex: if any
         // other spelling of the same hash also verified, one signed event
         // would have many ids, and whatever deduplicates events by id would
         // take each of them for a new event.
-        let calculatedId = event.calculateId()
-        guard Security.constantTimeCompare(calculatedId, event.id) else {
+        guard Security.constantTimeCompare(Data(digest).hex, event.id) else {
             // Don't reveal the actual values in the error for security
             throw NostrError.invalidEventId(expected: "[REDACTED]", actual: "[REDACTED]")
         }
         
         // Verify the signature
-        return try verify(signature: event.sig, data: eventData, publicKey: event.pubkey)
+        return try verify(signature: event.sig, digest: digest, publicKey: event.pubkey)
     }
     
     /// Generates a shared secret for encryption using ECDH.

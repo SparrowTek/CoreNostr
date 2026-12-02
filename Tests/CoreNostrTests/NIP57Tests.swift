@@ -361,4 +361,71 @@ struct NIP57Tests {
         
         #expect(invalidEvent.parseZapReceipt() == nil)
     }
+
+    // MARK: - Amounts from receipts
+
+    /// A zap receipt whose embedded request names `amount`. That is any
+    /// string at all: whoever writes the receipt writes the request into it.
+    private func receipt(amount: String, sender: String, eventId: String, recipient: String) throws -> NostrEvent {
+        let request = try keyPair.signEvent(NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.zapRequest.rawValue,
+            tags: [["relays", "wss://relay.com"], ["amount", amount], ["p", recipient], ["e", eventId]],
+            content: ""
+        ))
+        return NostrEvent(
+            pubkey: "provider",
+            kind: EventKind.zapReceipt.rawValue,
+            tags: [
+                ["p", recipient],
+                ["e", eventId],
+                ["P", sender],
+                ["bolt11", "lnbc1..."],
+                ["description", String(decoding: try JSONEncoder().encode(request), as: UTF8.self)]
+            ],
+            content: ""
+        )
+    }
+
+    @Test("Zap totals stop at the largest amount instead of overflowing")
+    func testZapTotalsSaturate() throws {
+        let eventId = String(repeating: "e", count: 64)
+        let recipient = String(repeating: "f", count: 64)
+        let receipts = try ["alice", "bob", "alice"].map {
+            try receipt(amount: String(Int64.max), sender: $0, eventId: eventId, recipient: recipient)
+        }
+
+        #expect(ZapStats.totalZapsForEvent(eventId, from: receipts).totalAmount == .max)
+        #expect(ZapStats.totalZapsForUser(recipient, from: receipts).totalAmount == .max)
+        #expect(ZapStats.topZappers(from: receipts).map(\.totalAmount) == [.max, .max])
+    }
+
+    @Test("An amount that is not above zero adds nothing to a total")
+    func testNonPositiveZapAmounts() throws {
+        let eventId = String(repeating: "e", count: 64)
+        let recipient = String(repeating: "f", count: 64)
+        let receipts = try [("-5000", "mallory"), ("0", "mallory"), ("1000", "alice"), (String(Int64.min), "mallory")].map {
+            try receipt(amount: $0.0, sender: $0.1, eventId: eventId, recipient: recipient)
+        }
+
+        #expect(ZapStats.totalZapsForEvent(eventId, from: receipts).totalAmount == 1000)
+        #expect(ZapStats.totalZapsForUser(recipient, from: receipts).totalAmount == 1000)
+
+        // Someone who sent nothing is not among the top senders.
+        let top = ZapStats.topZappers(from: receipts)
+        #expect(top.map(\.pubkey) == ["alice"])
+        #expect(top.map(\.totalAmount) == [1000])
+    }
+
+    @Test("Asking for a negative number of top zappers gets none", arguments: [-1, Int.min, 0])
+    func testTopZappersLimit(limit: Int) throws {
+        let receipts = [try receipt(
+            amount: "1000",
+            sender: "alice",
+            eventId: String(repeating: "e", count: 64),
+            recipient: String(repeating: "f", count: 64)
+        )]
+
+        #expect(ZapStats.topZappers(from: receipts, limit: limit).isEmpty)
+    }
 }

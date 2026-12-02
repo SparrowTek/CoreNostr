@@ -142,7 +142,12 @@ extension Data {
 }
 
 /// Secure wrapper for sensitive strings that prevents accidental logging
-public struct SecureString: Sendable {
+///
+/// However it is printed — interpolated into a string, passed to `print` or
+/// `dump`, shown by a debugger, or as part of a value that contains it — what
+/// comes out is a placeholder. The value is only to be had by asking for it,
+/// with ``unsafeValue()``.
+public struct SecureString: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     private let value: String
     
     public init(_ value: String) {
@@ -162,6 +167,13 @@ public struct SecureString: Sendable {
     /// Debug description that doesn't expose the value
     public var debugDescription: String {
         return "[SECURE_STRING: \(value.count) characters]"
+    }
+    
+    /// A mirror with nothing in it. Reflection is how `dump`, debuggers and
+    /// the default description of an enclosing value get at stored
+    /// properties, and would otherwise hand out the value.
+    public var customMirror: Mirror {
+        Mirror(self, children: [])
     }
 }
 

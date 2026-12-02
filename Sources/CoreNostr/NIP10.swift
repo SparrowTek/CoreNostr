@@ -77,8 +77,10 @@ public extension NostrEvent {
     func extractThreadReferences() -> [TagReference] {
         var references: [TagReference] = []
         
-        // Process e tags
-        let eTags = tags.filter { $0.first == "e" }
+        // Process e tags. One without an event id refers to nothing, and
+        // everything below reads the id without asking again whether it is
+        // there, so those are left out here.
+        let eTags = tags.filter { $0.count >= 2 && $0[0] == "e" }
         
         // Check for marked tags (preferred format)
         let markedTags = eTags.filter { $0.count >= 4 }
@@ -143,12 +145,21 @@ public extension NostrEvent {
     }
     
     /// Get the direct parent event ID if this is a reply
+    ///
+    /// A reply made straight to the event that starts a thread carries a
+    /// single tag, marked `root`, and no tag marked `reply`. The root is
+    /// then also the event replied to.
     var replyToEventId: String? {
         let refs = extractThreadReferences()
-        return refs.first { 
+        let reply = refs.first {
             if case .reply = $0 { return true }
             return false
-        }?.eventId
+        }
+        let root = refs.first {
+            if case .root = $0 { return true }
+            return false
+        }
+        return (reply ?? root)?.eventId
     }
     
     /// Get all mentioned event IDs
@@ -174,12 +185,66 @@ public extension NostrEvent {
 /// Extensions for creating threaded events
 public extension NostrEvent {
     
+    /// The `e` and `p` tags that make a text note a reply to `event`, as
+    /// NIP-10 lays them out.
+    ///
+    /// A reply to the event that starts a thread carries one `e` tag, marked
+    /// `root`. A reply further down carries two: the thread's root, and the
+    /// event replied to, marked `reply`. Either way the reply notifies the
+    /// author it answers and everyone that author's event notified.
+    ///
+    /// - Parameters:
+    ///   - event: The event being replied to
+    ///   - rootId: The id of the event that starts the thread, if the caller
+    ///     knows it. Otherwise it is taken from `event`: a reply names its
+    ///     thread's root, and an event that is not a reply is the root.
+    ///   - relayHint: A relay on which `event` can be found
+    ///   - author: The public key of whoever is replying, who is not
+    ///     notified of their own reply
+    /// - Returns: The tags, `e` tags first
+    static func replyTags(
+        to event: NostrEvent,
+        rootId: String? = nil,
+        relayHint: String? = nil,
+        author: PublicKey
+    ) -> [[String]] {
+        let relay = relayHint ?? ""
+        var tags: [[String]] = []
+        
+        if let rootId = rootId ?? event.rootEventId ?? event.replyToEventId, rootId != event.id {
+            // The thread started elsewhere. Its root is named the way the
+            // event replied to names it, hints and all, where it does.
+            let inherited = event.tags.first { tag in
+                tag.count >= 4 && tag[0] == "e" && tag[1] == rootId && tag[3] == "root"
+            }
+            tags.append(inherited ?? ["e", rootId, "", "root"])
+            tags.append(["e", event.id, relay, "reply", event.pubkey])
+        } else {
+            // The event replied to starts the thread.
+            tags.append(["e", event.id, relay, "root", event.pubkey])
+        }
+        
+        // Everyone in the conversation so far: the author replied to, and
+        // whoever that event notified.
+        var notified: [PublicKey] = []
+        let participants = [event.pubkey] + event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1] }
+        for pubkey in participants where pubkey != author && !notified.contains(pubkey) {
+            notified.append(pubkey)
+        }
+        tags.append(contentsOf: notified.map { ["p", $0] })
+        
+        return tags
+    }
+    
     /// Create a reply to another event
     /// - Parameters:
     ///   - event: The event to reply to
-    ///   - root: Optional root event of the thread (if different from direct parent)
+    ///   - root: Optional root event of the thread (if different from direct parent).
+    ///     If it is not given, the root is the one `event` names, or `event`
+    ///     itself if it is not a reply.
     ///   - content: The reply content
     ///   - mentions: Additional events to mention
+    ///   - relayHint: A relay on which `event` can be found
     ///   - keyPair: The key pair to sign with
     /// - Returns: A new signed reply event
     static func createReply(
@@ -187,29 +252,17 @@ public extension NostrEvent {
         root: NostrEvent? = nil,
         content: String,
         mentions: [NostrEvent] = [],
+        relayHint: String? = nil,
         keyPair: KeyPair
     ) throws -> NostrEvent {
-        var tags: [[String]] = []
+        var tags = replyTags(to: event, rootId: root?.id, relayHint: relayHint, author: keyPair.publicKey)
         
-        // Add p tag for the author we're replying to
-        tags.append(["p", event.pubkey])
-        
-        // Determine root event
-        let rootEvent = root ?? event.rootEventId.flatMap { _ in event } ?? event
-        
-        // Add root marker if applicable
-        if rootEvent.id != event.id {
-            tags.append(TagReference.root(
-                eventId: rootEvent.id,
-                marker: "root"
-            ).tag)
+        // With the root event in hand, its tag can say who wrote it.
+        if let root, let index = tags.firstIndex(where: { tag in
+            tag.count == 4 && tag[0] == "e" && tag[1] == root.id && tag[3] == "root"
+        }) {
+            tags[index].append(root.pubkey)
         }
-        
-        // Add reply marker
-        tags.append(TagReference.reply(
-            eventId: event.id,
-            marker: "reply"
-        ).tag)
         
         // Add mentions
         for mention in mentions {
@@ -218,7 +271,8 @@ public extension NostrEvent {
             ).tag)
             
             // Also add p tag for mentioned authors
-            if !tags.contains(where: { $0.count >= 2 && $0[0] == "p" && $0[1] == mention.pubkey }) {
+            if mention.pubkey != keyPair.publicKey,
+               !tags.contains(where: { $0.count >= 2 && $0[0] == "p" && $0[1] == mention.pubkey }) {
                 tags.append(["p", mention.pubkey])
             }
         }

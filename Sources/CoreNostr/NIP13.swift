@@ -115,7 +115,9 @@ public struct ProofOfWork: Sendable {
                 hashCount += 1
                 
                 if difficulty >= targetDifficulty {
-                    // Success! Return the mined event
+                    // Success! Return the mined event. The nonce tag changed
+                    // the id, so a signature the event came in with no longer
+                    // belongs to it: the result is unsigned, to be signed now.
                     return NostrEvent(
                         unvalidatedId: eventId,
                         pubkey: event.pubkey,
@@ -123,14 +125,16 @@ public struct ProofOfWork: Sendable {
                         kind: event.kind,
                         tags: eventTags,
                         content: event.content,
-                        sig: event.sig
+                        sig: ""
                     )
                 }
                 
-                nonce += 1
-                if nonce > config.maxNonce {
-                    break
+                // Checked before the increment, which would otherwise trap
+                // on a `maxNonce` at the top of the range.
+                guard nonce < config.maxNonce else {
+                    throw PoWError.nonceOverflow
                 }
+                nonce += 1
             }
             
             // Report progress
@@ -157,15 +161,22 @@ public struct ProofOfWork: Sendable {
                 try await mine(event: event, targetDifficulty: targetDifficulty, config: config)
             }
             
-            // Timeout task
+            // Timeout task. A timeout that is not a number, or not above
+            // zero, has run out before it began; one too long to matter is
+            // cut to a day rather than converted and trapped on.
             group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                guard timeout > 0 else {
+                    throw PoWError.miningTimeout
+                }
+                try await Task.sleep(for: .seconds(min(timeout, 86_400)))
                 throw PoWError.miningTimeout
             }
             
             // Return first result (either mined event or timeout error)
-            let result = try await group.next()!
-            group.cancelAll()
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else {
+                throw PoWError.miningTimeout
+            }
             return result
         }
     }
@@ -173,11 +184,30 @@ public struct ProofOfWork: Sendable {
     // MARK: - Verification
     
     /// Verify that an event meets the minimum difficulty requirement
+    ///
+    /// The work is read off the event's id as it stands, so the event has to
+    /// have been verified first: an id is only worth its zeros if it is the
+    /// hash of the event.
+    ///
+    /// An event says in its nonce tag what difficulty its miner was aiming
+    /// for. That target has to be at least `minimumDifficulty` too. Mining
+    /// for a low target now and then turns up an id with many more zeros,
+    /// and someone flooding a relay with cheap events would otherwise get
+    /// the lucky ones through as if they had paid for them (NIP-13).
+    ///
     /// - Parameters:
     ///   - event: The event to verify
     ///   - minimumDifficulty: The minimum number of leading zero bits required
+    ///   - requiringCommitment: Whether an event that does not say what
+    ///     difficulty it was mined for is refused. Without it such an event
+    ///     is judged by its id alone, which leaves the luck above open to
+    ///     anyone who leaves the target out.
     /// - Returns: true if the event meets or exceeds the difficulty requirement
-    public static func verify(event: NostrEvent, minimumDifficulty: Int) -> Bool {
+    public static func verify(
+        event: NostrEvent,
+        minimumDifficulty: Int,
+        requiringCommitment: Bool = false
+    ) -> Bool {
         guard minimumDifficulty >= 0 else { return false }
         
         // Check if event has a nonce tag
@@ -193,18 +223,20 @@ public struct ProofOfWork: Sendable {
         
         // Calculate actual difficulty
         let actualDifficulty = calculateDifficulty(eventId: event.id)
+        guard actualDifficulty >= minimumDifficulty else { return false }
         
-        // Verify the claimed difficulty matches
-        for nonceTag in nonceTags {
-            if nonceTag.count >= 3,
-               let claimedDifficulty = Int(nonceTag[2]) {
-                // The actual difficulty should meet both claimed and minimum
-                return actualDifficulty >= minimumDifficulty && actualDifficulty >= claimedDifficulty
-            }
+        // The difficulty the miner committed to
+        let committedDifficulty = nonceTags
+            .first { $0.count >= 3 && Int($0[2]) != nil }
+            .flatMap { Int($0[2]) }
+        
+        guard let committedDifficulty else {
+            return !requiringCommitment
         }
         
-        // If no valid nonce tag with difficulty, just check actual
-        return actualDifficulty >= minimumDifficulty
+        // The target has to be enough, and has to have been reached: an
+        // event short of its own target was not finished.
+        return committedDifficulty >= minimumDifficulty && actualDifficulty >= committedDifficulty
     }
     
     /// Calculate the difficulty (number of leading zero bits) of an event ID

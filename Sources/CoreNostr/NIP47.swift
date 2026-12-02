@@ -447,14 +447,34 @@ public struct NWCConnectionURI: Sendable, Codable {
 public struct NWCInfo: Sendable, Codable {
     public let methods: Set<NWCMethod>
     public let notifications: Set<NWCNotificationType>
+    
+    /// The encryption schemes the wallet supports, of those this library
+    /// knows. Empty when the wallet named schemes and none of them is known.
     public let encryptionSchemes: Set<NWCEncryption>
+    
+    /// Identifiers of the optional NWC extension specifications the wallet
+    /// supports, as its info event's `extensions` tag lists them: `"02"` for
+    /// notifications, `"05"` for transaction history, and so on.
+    public let extensions: Set<String>
     
     public init(methods: Set<NWCMethod>, 
                 notifications: Set<NWCNotificationType> = [],
-                encryptionSchemes: Set<NWCEncryption> = [.nip44]) {
+                encryptionSchemes: Set<NWCEncryption> = [.nip44],
+                extensions: Set<String> = []) {
         self.methods = methods
         self.notifications = notifications
         self.encryptionSchemes = encryptionSchemes
+        self.extensions = extensions
+    }
+    
+    /// Decodes stored capabilities, reading ones saved before extensions
+    /// were recorded as having none.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.methods = try container.decode(Set<NWCMethod>.self, forKey: .methods)
+        self.notifications = try container.decode(Set<NWCNotificationType>.self, forKey: .notifications)
+        self.encryptionSchemes = try container.decode(Set<NWCEncryption>.self, forKey: .encryptionSchemes)
+        self.extensions = try container.decodeIfPresent(Set<String>.self, forKey: .extensions) ?? []
     }
     
     /// Parse from info event content and tags
@@ -463,9 +483,11 @@ public struct NWCInfo: Sendable, Codable {
         let methodStrings = content.split(separator: " ").map(String.init)
         self.methods = Set(methodStrings.compactMap { NWCMethod(rawValue: $0) })
         
-        // Parse encryption schemes from tags
-        var encryptionSchemes = Set<NWCEncryption>()
+        // Parse encryption schemes from tags. `nil` until an `encryption`
+        // tag is seen, which is not the same as a tag naming nothing known.
+        var declaredSchemes: Set<NWCEncryption>?
         var notifications = Set<NWCNotificationType>()
+        var extensions = Set<String>()
         
         for tag in tags {
             guard tag.count >= 2 else { continue }
@@ -473,22 +495,24 @@ public struct NWCInfo: Sendable, Codable {
             switch tag[0] {
             case "encryption":
                 let schemes = tag[1].split(separator: " ").map(String.init)
-                encryptionSchemes = Set(schemes.compactMap { NWCEncryption(rawValue: $0) })
+                declaredSchemes = Set(schemes.compactMap { NWCEncryption(rawValue: $0) })
             case "notifications":
                 let types = tag[1].split(separator: " ").map(String.init)
                 notifications = Set(types.compactMap { NWCNotificationType(rawValue: $0) })
+            case "extensions":
+                extensions = Set(tag[1].split(separator: " ").map(String.init))
             default:
                 break
             }
         }
         
-        // Default to NIP-04 if no encryption specified (legacy support)
-        if encryptionSchemes.isEmpty {
-            encryptionSchemes = [.nip04]
-        }
-        
-        self.encryptionSchemes = encryptionSchemes
+        // A wallet with no `encryption` tag predates the tag and speaks
+        // NIP-04. One that has the tag has said what it speaks; if that is
+        // nothing known here, NIP-04 is not a fallback but a wrong guess,
+        // and the set stays empty.
+        self.encryptionSchemes = declaredSchemes ?? [.nip04]
         self.notifications = notifications
+        self.extensions = extensions
     }
     
     /// Generate content string for info event
@@ -512,6 +536,11 @@ public struct NWCInfo: Sendable, Codable {
             tags.append(["notifications", types])
         }
         
+        // Add extensions tag
+        if !extensions.isEmpty {
+            tags.append(["extensions", extensions.sorted().joined(separator: " ")])
+        }
+        
         return tags
     }
 }
@@ -525,10 +554,16 @@ public extension NostrEvent {
         methods: Set<NWCMethod>,
         notifications: Set<NWCNotificationType> = [],
         encryptionSchemes: Set<NWCEncryption> = [.nip44],
+        extensions: Set<String> = [],
         pubkey: String,
         privkey: String
     ) throws -> NostrEvent {
-        let info = NWCInfo(methods: methods, notifications: notifications, encryptionSchemes: encryptionSchemes)
+        let info = NWCInfo(
+            methods: methods,
+            notifications: notifications,
+            encryptionSchemes: encryptionSchemes,
+            extensions: extensions
+        )
         
         let event = NostrEvent(
             pubkey: pubkey,

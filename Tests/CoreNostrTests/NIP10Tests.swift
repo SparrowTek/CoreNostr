@@ -167,11 +167,12 @@ struct NIP10Tests {
         #expect(pTags.count == 1)
         #expect(pTags[0][1] == signedParentEvent.pubkey)
         
-        #expect(eTags.count == 1)
-        #expect(eTags[0][1] == signedParentEvent.id)
-        #expect(eTags[0].last == "reply")
+        // A reply to the event that starts a thread has one e tag, marked
+        // as the root and naming its author (NIP-10).
+        #expect(eTags == [["e", signedParentEvent.id, "", "root", signedParentEvent.pubkey]])
         
         // Verify thread references
+        #expect(replyEvent.rootEventId == signedParentEvent.id)
         #expect(replyEvent.replyToEventId == signedParentEvent.id)
         #expect(replyEvent.isReply)
     }
@@ -214,15 +215,113 @@ struct NIP10Tests {
         #expect(eTags.count == 2)
         
         // Should have root marker
-        let rootTag = eTags.first { $0.last == "root" }
+        let rootTag = eTags.first { $0.count > 3 && $0[3] == "root" }
         #expect(rootTag?[1] == signedRootEvent.id)
+        #expect(rootTag?.last == signedRootEvent.pubkey)
         
         // Should have reply marker for parent
-        let replyTag = eTags.first { $0.last == "reply" }
+        let replyTag = eTags.first { $0.count > 3 && $0[3] == "reply" }
         #expect(replyTag?[1] == signedParentEvent.id)
+        #expect(replyTag?.last == signedParentEvent.pubkey)
         
         #expect(nestedReply.rootEventId == signedRootEvent.id)
         #expect(nestedReply.replyToEventId == signedParentEvent.id)
+    }
+    
+    // MARK: - Replies as NIP-10 lays them out
+    
+    private func note(_ content: String, by author: KeyPair, tags: [[String]] = []) throws -> NostrEvent {
+        try author.signEvent(NostrEvent(pubkey: author.publicKey, kind: EventKind.textNote.rawValue, tags: tags, content: content))
+    }
+    
+    @Test("A reply to a reply keeps the thread's root without being told it")
+    func testNestedReplyFindsTheRoot() throws {
+        let thirdKeyPair = try KeyPair.generate()
+        let root = try note("root", by: otherKeyPair)
+        let first = try NostrEvent.createReply(to: root, content: "first reply", relayHint: "wss://relay.example.com", keyPair: thirdKeyPair)
+        
+        // The caller has only the event it replies to.
+        let second = try NostrEvent.createReply(to: first, content: "second reply", keyPair: keyPair)
+        
+        let eTags = second.tags.filter { $0.first == "e" }
+        #expect(eTags == [
+            // The root, as the event replied to named it.
+            ["e", root.id, "wss://relay.example.com", "root", root.pubkey],
+            ["e", first.id, "", "reply", first.pubkey]
+        ])
+        #expect(second.rootEventId == root.id)
+        #expect(second.replyToEventId == first.id)
+        
+        // And a third level down the root is still the root.
+        let third = try NostrEvent.createReply(to: second, content: "third reply", keyPair: otherKeyPair)
+        #expect(third.rootEventId == root.id)
+        #expect(third.replyToEventId == second.id)
+    }
+    
+    @Test("A reply notifies everyone in the conversation, and not its own author")
+    func testReplyNotifiesParticipants() throws {
+        let thirdKeyPair = try KeyPair.generate()
+        let root = try note("root", by: otherKeyPair)
+        let first = try NostrEvent.createReply(to: root, content: "first reply", keyPair: thirdKeyPair)
+        
+        // Replying to someone who replied to me.
+        let second = try NostrEvent.createReply(to: first, content: "second reply", keyPair: otherKeyPair)
+        
+        #expect(first.tags.filter { $0.first == "p" } == [["p", otherKeyPair.publicKey]])
+        #expect(second.tags.filter { $0.first == "p" } == [["p", thirdKeyPair.publicKey]])
+        
+        let fourth = try NostrEvent.createReply(to: second, content: "joining in", keyPair: keyPair)
+        #expect(fourth.tags.filter { $0.first == "p" } == [["p", otherKeyPair.publicKey], ["p", thirdKeyPair.publicKey]])
+    }
+    
+    @Test("A reply to an event written in the old positional style stays in its thread")
+    func testReplyToPositionalParent() throws {
+        let rootId = String(repeating: "aa", count: 32)
+        let grandparentId = String(repeating: "bb", count: 32)
+        // Two unmarked e tags: the first is the root, the last the parent.
+        let parent = try note("old style", by: otherKeyPair, tags: [["e", rootId], ["e", grandparentId]])
+        // One unmarked e tag: all that is known is what it replies to.
+        let single = try note("older style", by: otherKeyPair, tags: [["e", grandparentId]])
+        
+        let reply = try NostrEvent.createReply(to: parent, content: "reply", keyPair: keyPair)
+        #expect(reply.rootEventId == rootId)
+        #expect(reply.replyToEventId == parent.id)
+        
+        let replyToSingle = try NostrEvent.createReply(to: single, content: "reply", keyPair: keyPair)
+        #expect(replyToSingle.rootEventId == grandparentId)
+        #expect(replyToSingle.replyToEventId == single.id)
+    }
+    
+    @Test("An event marked only with the root of its thread is a reply to that root")
+    func testRootOnlyIsAReply() throws {
+        let rootId = String(repeating: "aa", count: 32)
+        let reply = try note("reply", by: keyPair, tags: [["e", rootId, "wss://relay.example.com", "root", otherKeyPair.publicKey]])
+        
+        #expect(reply.isReply)
+        #expect(reply.replyToEventId == rootId)
+        #expect(reply.rootEventId == rootId)
+        #expect(try note("not a reply", by: keyPair).isReply == false)
+    }
+    
+    @Test("The tags of a reply can be had without signing anything")
+    func testReplyTags() throws {
+        let root = try note("root", by: otherKeyPair)
+        let rootId = String(repeating: "cc", count: 32)
+        
+        #expect(NostrEvent.replyTags(to: root, author: keyPair.publicKey) == [
+            ["e", root.id, "", "root", root.pubkey],
+            ["p", root.pubkey]
+        ])
+        // The caller knows the thread started somewhere the event does not say.
+        #expect(NostrEvent.replyTags(to: root, rootId: rootId, relayHint: "wss://relay.example.com", author: keyPair.publicKey) == [
+            ["e", rootId, "", "root"],
+            ["e", root.id, "wss://relay.example.com", "reply", root.pubkey],
+            ["p", root.pubkey]
+        ])
+        // Replying to oneself notifies no one.
+        #expect(NostrEvent.replyTags(to: root, author: otherKeyPair.publicKey) == [
+            ["e", root.id, "", "root", root.pubkey]
+        ])
     }
     
     @Test("Create event with mentions")
@@ -338,5 +437,51 @@ struct NIP10Tests {
         #expect(signedEvent.mentionedEventIds.isEmpty)
         #expect(!signedEvent.isReply)
         #expect(!signedEvent.isThreaded)
+    }
+
+    // MARK: - Malformed tags
+
+    @Test("Reading a thread from an e tag with no event id does not crash", arguments: [
+        [["e"]],
+        [["e"], ["e"]],
+        [["e"], ["p", "abc"]],
+        [["e", ""]]
+    ])
+    func testMalformedETags(tags: [[String]]) throws {
+        // Decoded, as an event from a relay is: nothing has checked its tags.
+        let event = try decodedEvent(withTags: tags)
+
+        _ = event.extractThreadReferences()
+        _ = event.isReply
+        _ = event.isThreaded
+        _ = event.rootEventId
+        _ = event.replyToEventId
+    }
+
+    @Test("An e tag with no event id is not counted as a reference")
+    func testETagWithoutIDIsIgnored() throws {
+        let target = String(repeating: "a", count: 64)
+        let event = try decodedEvent(withTags: [["e"], ["e", target]])
+
+        // What is left is a single, well-formed reference: the parent.
+        #expect(event.replyToEventId == target)
+        #expect(event.extractThreadReferences().count == 1)
+
+        let empty = try decodedEvent(withTags: [["e"]])
+        #expect(empty.extractThreadReferences().isEmpty)
+        #expect(!empty.isReply)
+    }
+
+    private func decodedEvent(withTags tags: [[String]]) throws -> NostrEvent {
+        let object: [String: Any] = [
+            "id": String(repeating: "0", count: 64),
+            "pubkey": keyPair.publicKey,
+            "created_at": 1_700_000_000,
+            "kind": 1,
+            "tags": tags,
+            "content": "",
+            "sig": String(repeating: "0", count: 128)
+        ]
+        return try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: object))
     }
 }

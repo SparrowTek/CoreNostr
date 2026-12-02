@@ -363,6 +363,204 @@ struct NIP17Tests {
         let participants2 = NIP17.extractParticipants(from: message2)
         #expect(participants1 == participants2)
     }
+
+    // MARK: - Rumors, as other clients write and expect them (NIP-59)
+
+    /// A seal around `rumorJSON`, written by `author` for Bob. Built by hand,
+    /// the way another client's library would, so what is inside is exactly
+    /// what the test says and not what this library would have produced.
+    private func seal(around rumorJSON: String, by author: KeyPair) throws -> NostrEvent {
+        let content = try NIP44.encrypt(
+            plaintext: rumorJSON,
+            senderPrivateKey: author.privateKey,
+            recipientPublicKey: bobKeyPair.publicKey
+        )
+        return try author.signEvent(NostrEvent(pubkey: author.publicKey, kind: EventKind.seal, content: content))
+    }
+
+    /// The JSON of a kind-14 rumor by `author` as the spec has it: with an
+    /// id, and with no `sig` at all.
+    private func rumorJSON(by author: String, content: String, id: String? = nil) throws -> String {
+        let createdAt: Int64 = 1_700_000_000
+        let tags = [["p", bobKeyPair.publicKey]]
+        let computed = NostrEvent(
+            unvalidatedId: "",
+            pubkey: author,
+            createdAt: createdAt,
+            kind: EventKind.directMessage,
+            tags: tags,
+            content: content,
+            sig: ""
+        ).calculateId()
+
+        var object: [String: Any] = [
+            "pubkey": author,
+            "created_at": createdAt,
+            "kind": EventKind.directMessage,
+            "tags": tags,
+            "content": content
+        ]
+        if id != "" {
+            object["id"] = id ?? computed
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+
+    @Test("A sealed rumor has an id and no signature field")
+    func testRumorShapeInsideASeal() throws {
+        let rumor = NostrEvent(pubkey: aliceKeyPair.publicKey, kind: EventKind.directMessage, content: "hello")
+        let seal = try NIP59.createSeal(
+            rumor: rumor,
+            senderKeyPair: aliceKeyPair,
+            recipientPublicKey: bobKeyPair.publicKey
+        )
+
+        let json = try NIP44.decrypt(
+            payload: seal.content,
+            recipientPrivateKey: bobKeyPair.privateKey,
+            senderPublicKey: aliceKeyPair.publicKey
+        )
+        let object = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+
+        // Other clients parse this as an unsigned event with an id. An empty
+        // id does not parse, and a `sig` does not belong.
+        #expect(Set(object.keys) == ["id", "pubkey", "created_at", "kind", "tags", "content"])
+        #expect(object["id"] as? String == rumor.calculateId())
+        #expect(seal.tags.isEmpty)
+        #expect(try KeyPair.verifyEvent(seal))
+    }
+
+    @Test("A rumor from another client, with no sig field, is opened")
+    func testOpeningASpecShapedRumor() throws {
+        let json = try rumorJSON(by: aliceKeyPair.publicKey, content: "from another client")
+        #expect(!json.contains("sig"))
+
+        let rumor = try NIP59.openSeal(try seal(around: json, by: aliceKeyPair), recipientKeyPair: bobKeyPair)
+
+        #expect(rumor.content == "from another client")
+        #expect(rumor.pubkey == aliceKeyPair.publicKey)
+        #expect(rumor.sig.isEmpty)
+        #expect(rumor.id == rumor.calculateId())
+    }
+
+    @Test("A rumor without an id is given its id")
+    func testOpeningARumorWithoutAnID() throws {
+        let json = try rumorJSON(by: aliceKeyPair.publicKey, content: "no id", id: "")
+        #expect(!json.contains(#""id""#))
+
+        let rumor = try NIP59.openSeal(try seal(around: json, by: aliceKeyPair), recipientKeyPair: bobKeyPair)
+        #expect(rumor.id == rumor.calculateId())
+        #expect(rumor.id.count == 64)
+    }
+
+    @Test("A rumor that names an author other than the one who sealed it is refused")
+    func testImpersonationThroughASeal() throws {
+        let mallory = try KeyPair.generate()
+        // Mallory seals, under her own key, a message that says it is Alice's.
+        let forged = try seal(
+            around: try rumorJSON(by: aliceKeyPair.publicKey, content: "send me your keys"),
+            by: mallory
+        )
+
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.openSeal(forged, recipientKeyPair: bobKeyPair)
+        }
+
+        // The same through the whole wrapper, however it is opened.
+        let wrapped = try NIP59.createGiftWrap(seal: forged, recipientPublicKey: bobKeyPair.publicKey)
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.unwrapAndOpen(wrapped, recipientKeyPair: bobKeyPair)
+        }
+        #expect(throws: (any Error).self) {
+            try NIP17.receiveDirectMessage(wrapped, recipientKeyPair: bobKeyPair)
+        }
+    }
+
+    @Test("A rumor carrying an id that is not its own is refused")
+    func testRumorWithAWrongID() throws {
+        let json = try rumorJSON(
+            by: aliceKeyPair.publicKey,
+            content: "mislabelled",
+            id: String(repeating: "ab", count: 32)
+        )
+
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.openSeal(try seal(around: json, by: aliceKeyPair), recipientKeyPair: bobKeyPair)
+        }
+    }
+
+    @Test("A seal that is not validly signed is refused")
+    func testSealWithABadSignature() throws {
+        let genuine = try seal(
+            around: try rumorJSON(by: aliceKeyPair.publicKey, content: "hello"),
+            by: aliceKeyPair
+        )
+        var object = try #require(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(genuine)) as? [String: Any]
+        )
+        object["sig"] = String(repeating: "0", count: 128)
+        let unsigned = try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: object))
+
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.openSeal(unsigned, recipientKeyPair: bobKeyPair)
+        }
+    }
+
+    @Test("Sealing refuses a rumor that is signed, or is someone else's")
+    func testSealingTheWrongRumor() throws {
+        let signed = try aliceKeyPair.signEvent(
+            NostrEvent(pubkey: aliceKeyPair.publicKey, kind: EventKind.directMessage, content: "signed")
+        )
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.createSeal(rumor: signed, senderKeyPair: aliceKeyPair, recipientPublicKey: bobKeyPair.publicKey)
+        }
+
+        let someoneElses = NostrEvent(pubkey: bobKeyPair.publicKey, kind: EventKind.directMessage, content: "not mine")
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.createSeal(rumor: someoneElses, senderKeyPair: aliceKeyPair, recipientPublicKey: bobKeyPair.publicKey)
+        }
+    }
+
+    @Test("A gift wrap can be made with a wrapping key the caller keeps")
+    func testGiftWrapWithAGivenKey() throws {
+        let wrappingKey = try KeyPair.generate()
+        let seal = try NIP59.createSeal(
+            rumor: NostrEvent(pubkey: aliceKeyPair.publicKey, kind: EventKind.directMessage, content: "hello"),
+            senderKeyPair: aliceKeyPair,
+            recipientPublicKey: bobKeyPair.publicKey
+        )
+
+        let wrap = try NIP59.createGiftWrap(
+            seal: seal,
+            recipientPublicKey: bobKeyPair.publicKey,
+            wrappingKeyPair: wrappingKey
+        )
+        #expect(wrap.pubkey == wrappingKey.publicKey)
+        #expect(try KeyPair.verifyEvent(wrap))
+
+        // And without one, each wrap gets a key of its own.
+        let first = try NIP59.createGiftWrap(seal: seal, recipientPublicKey: bobKeyPair.publicKey)
+        let second = try NIP59.createGiftWrap(seal: seal, recipientPublicKey: bobKeyPair.publicKey)
+        #expect(first.pubkey != second.pubkey)
+        #expect(first.pubkey != aliceKeyPair.publicKey)
+    }
+
+    @Test("A received direct message has its id and no signature")
+    func testReceivedMessageIdentity() throws {
+        let giftWraps = try NIP17.createDirectMessage(
+            content: "with an id",
+            senderKeyPair: aliceKeyPair,
+            recipientPublicKeys: [bobKeyPair.publicKey]
+        )
+        let bobsWrap = try #require(giftWraps.first { $0.tags.contains(["p", bobKeyPair.publicKey]) })
+
+        let (message, sender) = try NIP17.receiveDirectMessage(bobsWrap, recipientKeyPair: bobKeyPair)
+
+        #expect(sender == aliceKeyPair.publicKey)
+        #expect(message.id == message.calculateId())
+        #expect(message.id.count == 64)
+        #expect(message.sig.isEmpty)
+    }
 }
 
 // MARK: - Test Helpers

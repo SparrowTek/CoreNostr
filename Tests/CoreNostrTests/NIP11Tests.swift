@@ -628,4 +628,65 @@ struct NIP11Tests {
         #expect(fees.publication?[1].kinds == [1])
         #expect(fees.publication?[3].kinds == [30000, 30001, 30002])
     }
+
+    @Test("A retention policy that names ranges of kinds does not make the whole document unreadable")
+    func testRetentionPolicyWithKindRanges() throws {
+        // The example in NIP-11.
+        let json = """
+        {
+            "name": "Relay with a retention policy",
+            "supported_nips": [1, 11],
+            "retention": [
+                {"kinds": [0, 1, [5, 7], [40, 49]], "time": 3600},
+                {"kinds": [[40000, 49999]], "time": 100},
+                {"kinds": [[30000, 39999]], "count": 1000},
+                {"time": 3600, "count": 10000},
+                {"kinds": [4], "time": null},
+                {"kinds": [1, "all the others", [9, 3], [1, 2, 3]], "time": "a while"}
+            ]
+        }
+        """
+        
+        let information = try JSONDecoder().decode(RelayInformation.self, from: Data(json.utf8))
+        let policies = try #require(information.retentionPolicy)
+        
+        #expect(information.name == "Relay with a retention policy")
+        #expect(policies.count == 6)
+        #expect(policies[0].kinds == [0, 1])
+        #expect(policies[0].kindRanges == [5...7, 40...49])
+        #expect(policies[0].time == 3600)
+        #expect(policies[1].kinds == [])
+        #expect(policies[1].kindRanges == [40000...49999])
+        #expect(policies[2].count == 1000)
+        #expect(policies[3].kinds == nil)
+        #expect(policies[3].kindRanges == nil)
+        #expect(policies[4].time == nil)
+        // What cannot be read is passed over, and the rest is kept.
+        #expect(policies[5].kinds == [1])
+        #expect(policies[5].kindRanges == nil)
+        #expect(policies[5].time == nil)
+        
+        #expect(policies[0].applies(toKind: 6))
+        #expect(policies[0].applies(toKind: 1))
+        #expect(!policies[0].applies(toKind: 8))
+        #expect(policies[3].applies(toKind: 12345))
+    }
+    
+    @Test("A retention policy is written the way it is read")
+    func testRetentionPolicyRoundTrip() throws {
+        let policy = RetentionPolicy(time: 3600, kinds: [0, 1], kindRanges: [5...7])
+        
+        let data = try JSONEncoder().encode(policy)
+        let object = try #require(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+        #expect(object == ["time": 3600, "kinds": [0, 1, [5, 7]]] as NSDictionary)
+        
+        let decoded = try JSONDecoder().decode(RetentionPolicy.self, from: data)
+        #expect(decoded.kinds == [0, 1])
+        #expect(decoded.kindRanges == [5...7])
+        #expect(decoded.time == 3600)
+        
+        // A policy for every kind names none.
+        let everything = try JSONEncoder().encode(RetentionPolicy(count: 10))
+        #expect(try JSONSerialization.jsonObject(with: everything) as? NSDictionary == ["count": 10] as NSDictionary)
+    }
 }

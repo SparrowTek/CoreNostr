@@ -273,4 +273,19 @@ struct NIP25Tests {
         #expect(reaction == nil)
         #expect(websiteReaction == nil)
     }
+
+    // MARK: - Website URLs
+
+    @Test("Reacting to a URL with no scheme does not crash", arguments: [
+        "example.com/",
+        "example.com/path/",
+        "/just/a/path/",
+        "//example.com/"
+    ])
+    func testWebsiteReactionToSchemelessURL(address: String) throws {
+        let url = try #require(URL(string: address))
+
+        let event = try CoreNostr.createWebsiteReaction(to: url, reaction: .plus, keyPair: keyPair)
+        #expect(event.tags.contains { $0.first == "r" })
+    }
 }

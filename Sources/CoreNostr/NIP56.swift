@@ -127,7 +127,7 @@ public enum NIP56 {
         // Find the reported event ID (optional)
         let eTag = event.tags.first(where: { $0.count >= 2 && $0[0] == "e" })
         let reportedEventId = eTag?[1]
-        let reportTypeFromE = eTag != nil && eTag!.count >= 3 ? ReportType(rawValue: eTag![2]) : nil
+        let reportTypeFromE = eTag.flatMap { $0.count >= 3 ? ReportType(rawValue: $0[2]) : nil }
         
         // Determine report type (prefer e tag type if available)
         let reportType = reportTypeFromE ?? reportTypeFromP ?? .other

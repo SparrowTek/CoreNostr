@@ -29,26 +29,58 @@ public enum NIP59 {
         }
     }
     
+    /// A rumor as it travels inside a seal: an event with its id and without
+    /// a signature.
+    ///
+    /// The id is optional on the way in only. Rumors written by earlier
+    /// versions of this library carried an empty one, and there is nothing
+    /// lost in computing it here instead.
+    private struct Rumor: Codable {
+        let id: String?
+        let pubkey: String
+        let createdAt: Int64
+        let kind: Int
+        let tags: [[String]]
+        let content: String
+        
+        enum CodingKeys: String, CodingKey {
+            case id, pubkey, kind, tags, content
+            case createdAt = "created_at"
+        }
+    }
+    
     /// Create a seal (kind 13) event
     /// - Parameters:
-    ///   - event: The rumor event to seal
+    ///   - event: The rumor event to seal: unsigned, and authored by the
+    ///     sender. Its id is computed here, whatever it was given.
     ///   - senderKeyPair: The sender's key pair
     ///   - recipientPublicKey: The recipient's public key
     /// - Returns: The sealed event
+    /// - Throws: ``GiftWrapError/invalidEvent`` if the rumor is signed, or
+    ///   names an author other than the sender. A receiver refuses a rumor
+    ///   whose author is not the one who sealed it.
     public static func createSeal(
         rumor event: NostrEvent,
         senderKeyPair: KeyPair,
         recipientPublicKey: String
     ) throws -> NostrEvent {
         // Ensure the event is unsigned (a rumor)
-        guard event.sig.isEmpty else {
+        guard event.sig.isEmpty, event.pubkey == senderKeyPair.publicKey else {
             throw GiftWrapError.invalidEvent
         }
         
-        // Serialize the rumor event
+        // Serialize the rumor event. A rumor has an id like any event, and
+        // no `sig` field at all — not an empty one.
         let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        let eventData = try encoder.encode(event)
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let eventData = try encoder.encode(Rumor(
+            id: event.calculateId(),
+            pubkey: event.pubkey,
+            createdAt: event.createdAt,
+            kind: event.kind,
+            tags: event.tags,
+            content: event.content
+        ))
         let eventJSON = String(decoding: eventData, as: UTF8.self)
         
         // Encrypt the rumor using NIP-44
@@ -78,15 +110,19 @@ public enum NIP59 {
     ///   - seal: The sealed event to wrap
     ///   - recipientPublicKey: The recipient's public key
     ///   - expirationTime: Optional expiration timestamp for disappearing messages
+    ///   - wrappingKeyPair: The one-time key the gift wrap is signed and
+    ///     encrypted with. A new one is generated if none is given; pass one
+    ///     to keep it, which is what later deleting the wrap takes.
     /// - Returns: The gift wrapped event
     public static func createGiftWrap(
         seal: NostrEvent,
         recipientPublicKey: String,
         relayUrl: String? = nil,
-        expirationTime: Int64? = nil
+        expirationTime: Int64? = nil,
+        wrappingKeyPair: KeyPair? = nil
     ) throws -> NostrEvent {
         // Generate random key pair for gift wrap
-        let randomKeyPair = try generateRandomKeyPair()
+        let randomKeyPair = try wrappingKeyPair ?? generateRandomKeyPair()
         
         // Serialize the seal event
         let encoder = JSONEncoder()
@@ -169,16 +205,24 @@ public enum NIP59 {
     }
     
     /// Open a seal event
+    ///
+    /// The rumor that comes back is the sealer's own: a rumor naming any
+    /// other author is refused. Without that, anyone could seal a message
+    /// under their own key and have it read as coming from someone else.
+    ///
     /// - Parameters:
     ///   - seal: The seal event
     ///   - recipientKeyPair: The recipient's key pair
-    /// - Returns: The original rumor event
+    /// - Returns: The original rumor event, unsigned, with its id filled in
+    /// - Throws: ``GiftWrapError/invalidEvent`` if the seal is not validly
+    ///   signed, if the rumor names an author other than the seal's, or if
+    ///   the rumor carries an id that is not its own.
     public static func openSeal(
         _ seal: NostrEvent,
         recipientKeyPair: KeyPair
     ) throws -> NostrEvent {
-        // Verify this is a seal event
-        guard seal.kind == EventKind.seal else {
+        // Verify this is a seal event, signed by the key it names
+        guard seal.kind == EventKind.seal, (try? KeyPair.verifyEvent(seal)) == true else {
             throw GiftWrapError.invalidEvent
         }
         
@@ -189,15 +233,42 @@ public enum NIP59 {
             senderPublicKey: seal.pubkey
         )
         
-        // Parse the rumor event
-        guard let rumorData = decryptedContent.data(using: .utf8) else {
+        // Parse the rumor. It is an unsigned event, so it is not decoded as
+        // a signed one: that would demand a `sig` no rumor should have.
+        let rumor = try JSONDecoder().decode(Rumor.self, from: Data(decryptedContent.utf8))
+        
+        // The seal is what vouches for the rumor, and it vouches only for
+        // its own author's words.
+        guard rumor.pubkey == seal.pubkey else {
             throw GiftWrapError.invalidEvent
         }
         
-        let decoder = JSONDecoder()
-        let rumor = try decoder.decode(NostrEvent.self, from: rumorData)
+        let unidentified = NostrEvent(
+            unvalidatedId: "",
+            pubkey: rumor.pubkey,
+            createdAt: rumor.createdAt,
+            kind: rumor.kind,
+            tags: rumor.tags,
+            content: rumor.content,
+            sig: ""
+        )
+        let id = unidentified.calculateId()
         
-        return rumor
+        // An id that is given has to be the right one. Replies and reactions
+        // refer to a message by it.
+        if let claimed = rumor.id, !claimed.isEmpty, claimed != id {
+            throw GiftWrapError.invalidEvent
+        }
+        
+        return NostrEvent(
+            unvalidatedId: id,
+            pubkey: rumor.pubkey,
+            createdAt: rumor.createdAt,
+            kind: rumor.kind,
+            tags: rumor.tags,
+            content: rumor.content,
+            sig: ""
+        )
     }
     
     /// Convenience method to unwrap and open a gift wrap in one step

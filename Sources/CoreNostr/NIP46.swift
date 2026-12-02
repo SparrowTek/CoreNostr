@@ -269,6 +269,62 @@ public enum NIP46 {
         
         /// Decrypt using NIP-44.
         case nip44Decrypt = "nip44_decrypt"
+        
+        /// Ask the signer which relays the connection should use from now on.
+        case switchRelays = "switch_relays"
+        
+        /// Tell the signer the session is no longer needed.
+        case logout = "logout"
+    }
+    
+    // MARK: - Client Metadata
+    
+    /// What a client says about itself when it connects, so that the signer
+    /// can label the connection.
+    ///
+    /// The fields mirror the `nostrconnect://` query parameters. A `bunker://`
+    /// URI carries nothing that identifies the client, so in that flow this —
+    /// the fourth `connect` parameter — is the signer's only source for it.
+    ///
+    /// It is supplied by the client and unauthenticated: a display hint, never
+    /// grounds for an authorization decision.
+    public struct ClientMetadata: Sendable, Codable, Equatable {
+        /// The name of the client application.
+        public var name: String?
+        
+        /// The canonical URL of the client application.
+        public var url: String?
+        
+        /// A small image representing the client application.
+        public var image: String?
+        
+        public init(name: String? = nil, url: String? = nil, image: String? = nil) {
+            self.name = name
+            self.url = url
+            self.image = image
+        }
+        
+        /// Reads the metadata from a `connect` request's fourth parameter.
+        ///
+        /// - Returns: `nil` if the parameter is not a JSON object. Fields that
+        ///   are missing, or are not strings, are left empty.
+        public init?(connectParameter: String) {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(connectParameter.utf8)) as? [String: Any] else {
+                return nil
+            }
+            self.init(
+                name: object["name"] as? String,
+                url: object["url"] as? String,
+                image: object["image"] as? String
+            )
+        }
+        
+        /// The JSON-stringified object sent as the fourth `connect` parameter.
+        public func connectParameter() throws -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            return String(decoding: try encoder.encode(self), as: UTF8.self)
+        }
     }
     
     // MARK: - Request/Response
@@ -328,27 +384,34 @@ public enum NIP46 {
             self.error = error
         }
         
-        /// Decodes a response, which has to carry a result, an error, or both.
+        /// Decodes a response, which has to have a `result` field, an `error`
+        /// field, or both.
         ///
-        /// Both fields are optional on the wire, so without this any object
-        /// with an `id` would decode as a response — a request included. A
-        /// request and its response are encrypted under the same conversation
-        /// key, which lets a relay hand a client its own request back; read as
-        /// a response, that would look like a success with nothing in it.
+        /// Both are optional on the wire, so without this any object with an
+        /// `id` would decode as a response — a request included. A request
+        /// and its response are encrypted under the same conversation key,
+        /// which lets a relay hand a client its own request back; read as a
+        /// response, that would look like a success with nothing in it.
+        ///
+        /// A field that is present and `null` counts: `switch_relays` answers
+        /// `null` when there is nothing to change, and some signers write
+        /// that as the field's value rather than as a string.
         public init(from decoder: any Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             let id = try container.decode(String.self, forKey: .id)
-            let result = try container.decodeIfPresent(String.self, forKey: .result)
-            let error = try container.decodeIfPresent(String.self, forKey: .error)
             
-            guard result != nil || error != nil else {
+            guard container.contains(.result) || container.contains(.error) else {
                 throw DecodingError.dataCorrupted(DecodingError.Context(
                     codingPath: container.codingPath,
-                    debugDescription: "A NIP-46 response carries a result or an error"
+                    debugDescription: "A NIP-46 response has a result or an error"
                 ))
             }
             
-            self.init(id: id, result: result, error: error)
+            self.init(
+                id: id,
+                result: try container.decodeIfPresent(String.self, forKey: .result),
+                error: try container.decodeIfPresent(String.self, forKey: .error)
+            )
         }
         
         /// Whether this is an auth_url challenge.
@@ -604,21 +667,42 @@ public enum NIP46 {
     // MARK: - Request Builders
     
     /// Creates a connect request.
+    ///
+    /// The parameters are positional — signer key, secret, requested
+    /// permissions, client metadata — so one that is left out is written as
+    /// an empty string whenever a later one is given.
+    ///
+    /// - Parameters:
+    ///   - signerPubkey: The remote signer's public key
+    ///   - secret: The secret from the `bunker://` URI, if it had one
+    ///   - permissions: Permissions to ask the signer for
+    ///   - metadata: How the client describes itself to the signer. A
+    ///     `bunker://` URI says nothing about the client, so a client
+    ///     connecting with one should send this.
     public static func connectRequest(
         signerPubkey: String,
         secret: String? = nil,
-        permissions: [Permission]? = nil
+        permissions: [Permission]? = nil,
+        metadata: ClientMetadata? = nil
     ) -> Request {
+        let serializedMetadata = metadata.flatMap { try? $0.connectParameter() }
+        
         var params = [signerPubkey]
         
         if let secret = secret {
             params.append(secret)
-        } else if permissions != nil {
+        } else if permissions != nil || serializedMetadata != nil {
             params.append("") // Empty secret placeholder
         }
         
         if let permissions = permissions {
             params.append(formatPermissions(permissions))
+        } else if serializedMetadata != nil {
+            params.append("") // Empty permissions placeholder
+        }
+        
+        if let serializedMetadata {
+            params.append(serializedMetadata)
         }
         
         return Request(method: .connect, params: params)
@@ -638,6 +722,41 @@ public enum NIP46 {
     /// Creates a ping request.
     public static func pingRequest() -> Request {
         Request(method: .ping)
+    }
+    
+    /// Creates a switch_relays request.
+    public static func switchRelaysRequest() -> Request {
+        Request(method: .switchRelays)
+    }
+    
+    /// Creates a logout request.
+    public static func logoutRequest() -> Request {
+        Request(method: .logout)
+    }
+    
+    /// Reads the result of a `switch_relays` request.
+    ///
+    /// The signer answers with a JSON-stringified array of relay URLs, or
+    /// with `null` when there is nothing to change.
+    ///
+    /// - Returns: The relays to use from now on, or `nil` if the signer asked
+    ///   for no change — or sent something that is not a list of relay URLs,
+    ///   which is no reason to abandon relays that work.
+    public static func relays(fromSwitchRelaysResult result: String?) -> [String]? {
+        guard let result,
+              let urls = try? JSONDecoder().decode([String].self, from: Data(result.utf8)) else {
+            return nil
+        }
+        
+        let relays = urls.filter(Validation.isValidRelayURL)
+        return relays.isEmpty ? nil : relays
+    }
+    
+    /// Formats a list of relays as the result of a `switch_relays` request.
+    public static func switchRelaysResult(_ relays: [String]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(relays), as: UTF8.self)
     }
     
     /// Creates a NIP-04 encrypt request.

@@ -460,4 +460,90 @@ struct NIP13Tests {
         
         #expect(minedEvent.powDifficulty >= 16)
     }
+
+    // MARK: - Limits
+
+    @Test("Running out of nonces at the top of the range is an error, not a crash")
+    func testNonceRangeEndsAtTheMaximum() async throws {
+        let event = NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.textNote.rawValue, content: "top of the range")
+        let config = ProofOfWork.MiningConfig(startNonce: .max - 2, maxNonce: .max)
+
+        // Three nonces will not produce 200 leading zero bits.
+        await #expect(throws: ProofOfWork.PoWError.self) {
+            _ = try await ProofOfWork.mine(event: event, targetDifficulty: 200, config: config)
+        }
+    }
+
+    @Test("A timeout that is not a positive number has already run out", arguments: [0, -1, -TimeInterval.infinity, TimeInterval.nan])
+    func testDegenerateTimeout(timeout: TimeInterval) async throws {
+        let event = NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.textNote.rawValue, content: "no time at all")
+
+        await #expect(throws: ProofOfWork.PoWError.self) {
+            _ = try await ProofOfWork.mine(event: event, targetDifficulty: 200, timeout: timeout)
+        }
+    }
+
+    @Test("A timeout too long to count is not a crash", arguments: [TimeInterval.infinity, TimeInterval.greatestFiniteMagnitude])
+    func testEnormousTimeout(timeout: TimeInterval) async throws {
+        let event = NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.textNote.rawValue, content: "all the time in the world")
+
+        // Easy enough to finish at once; the timeout only has to be survived.
+        let mined = try await ProofOfWork.mine(event: event, targetDifficulty: 4, timeout: timeout)
+        #expect(mined.powDifficulty >= 4)
+    }
+
+    @Test("Mining a signed event returns it unsigned, since its id has changed")
+    func testMiningDropsTheStaleSignature() async throws {
+        let signed = try keyPair.signEvent(
+            NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.textNote.rawValue, content: "signed too early")
+        )
+
+        let mined = try await ProofOfWork.mine(event: signed, targetDifficulty: 8)
+
+        #expect(mined.id != signed.id)
+        #expect(mined.sig.isEmpty)
+        // Signed again, it verifies under its new id and keeps its work.
+        let resigned = try keyPair.signEvent(mined)
+        #expect(resigned.id == mined.id)
+        #expect(try KeyPair.verifyEvent(resigned))
+        #expect(resigned.powDifficulty >= 8)
+    }
+
+    /// An event with an id of 15 leading zero bits, saying it was mined for
+    /// `target` — or not saying.
+    private func event(committedTo target: String?) -> NostrEvent {
+        NostrEvent(
+            unvalidatedId: "0001" + String(repeating: "f", count: 60),
+            pubkey: keyPair.publicKey,
+            createdAt: Int64(Date().timeIntervalSince1970),
+            kind: EventKind.textNote.rawValue,
+            tags: [target.map { ["nonce", "12345", $0] } ?? ["nonce", "12345"]],
+            content: "Test",
+            sig: "dummy"
+        )
+    }
+    
+    @Test("Work found by luck while mining for less is not accepted as work for more")
+    func testLowCommitmentIsRefused() {
+        // Fifteen zero bits, turned up while aiming for four.
+        let lucky = event(committedTo: "4")
+        
+        #expect(ProofOfWork.verify(event: lucky, minimumDifficulty: 4))
+        #expect(!ProofOfWork.verify(event: lucky, minimumDifficulty: 5))
+        #expect(!ProofOfWork.verify(event: lucky, minimumDifficulty: 12))
+        
+        // The same id, mined for what it has.
+        #expect(ProofOfWork.verify(event: event(committedTo: "15"), minimumDifficulty: 12))
+        #expect(ProofOfWork.verify(event: event(committedTo: "12"), minimumDifficulty: 12))
+    }
+    
+    @Test("An event that does not say what it was mined for is accepted only if that is allowed", arguments: [nil, "many"] as [String?])
+    func testMissingCommitment(target: String?) {
+        let uncommitted = event(committedTo: target)
+        
+        #expect(ProofOfWork.verify(event: uncommitted, minimumDifficulty: 12))
+        #expect(!ProofOfWork.verify(event: uncommitted, minimumDifficulty: 12, requiringCommitment: true))
+        #expect(!ProofOfWork.verify(event: uncommitted, minimumDifficulty: 16))
+        #expect(ProofOfWork.verify(event: uncommitted, minimumDifficulty: 0, requiringCommitment: true))
+    }
 }

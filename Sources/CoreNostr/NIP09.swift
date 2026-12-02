@@ -20,13 +20,28 @@ public extension NostrEvent {
             .map { $0[1] }
     }
     
+    /// Extract the coordinates (`kind:pubkey:identifier`) of the replaceable
+    /// events that this deletion event is requesting to delete
+    var deletedEventCoordinates: [String] {
+        guard isDeletionEvent else { return [] }
+        
+        return tags
+            .filter { $0.count >= 2 && $0[0] == "a" }
+            .map { $0[1] }
+    }
+    
     /// Extract the reason for deletion if provided
+    ///
+    /// The reason is the event's content (NIP-09). A `reason` tag, which
+    /// earlier versions of this library wrote, is read when the content is
+    /// empty.
     var deletionReason: String? {
         guard isDeletionEvent else { return nil }
         
-        // Look for a tag with "reason" as the first element
-        let reasonTag = tags.first { $0.count >= 2 && $0[0] == "reason" }
-        return reasonTag?[1]
+        if !content.isEmpty {
+            return content
+        }
+        return tags.first { $0.count >= 2 && $0[0] == "reason" }?[1]
     }
     
     /// Get deletion information for a specific event ID
@@ -67,13 +82,15 @@ public extension CoreNostr {
             tags.append(["reason", reason])
         }
         
-        // Create the deletion event
+        // Create the deletion event. The reason is its content (NIP-09);
+        // the tag above is this library's own and is kept for those who
+        // read it.
         let event = NostrEvent(
             pubkey: keyPair.publicKey,
             createdAt: Date(),
             kind: EventKind.deletion.rawValue,
             tags: tags,
-            content: reason ?? ""  // Content can also contain the reason
+            content: reason ?? ""
         )
         
         return try keyPair.signEvent(event)
@@ -129,8 +146,21 @@ public extension Filter {
 }
 
 /// Helper to track deletion status
+///
+/// A deletion request counts for the events of whoever made it and for no
+/// one else's: anyone can publish a kind 5 event naming any event id. Ask
+/// ``isDeleted(_:)-(NostrEvent)`` with the event in hand, so that its author
+/// can be compared; the variant that takes only an id cannot know who wrote
+/// the event and says only that someone has asked for it to be deleted.
+///
+/// The tracker does not verify signatures. Give it deletion events that have
+/// been verified.
 public struct DeletionTracker: Sendable {
-    private var deletions: [EventID: DeletionInfo] = [:]
+    /// The requests naming each event id, in the order they were processed.
+    private var deletions: [EventID: [DeletionInfo]] = [:]
+    
+    /// The requests naming each coordinate (`kind:pubkey:identifier`).
+    private var coordinateDeletions: [String: [DeletionInfo]] = [:]
     
     public struct DeletionInfo: Sendable {
         public let deletionEventId: EventID
@@ -145,27 +175,63 @@ public struct DeletionTracker: Sendable {
     public mutating func processDeletionEvent(_ event: NostrEvent) {
         guard event.isDeletionEvent else { return }
         
-        let reason = event.deletionReason
-        let timestamp = Date(timeIntervalSince1970: TimeInterval(event.createdAt))
+        let info = DeletionInfo(
+            deletionEventId: event.id,
+            deletionTimestamp: Date(timeIntervalSince1970: TimeInterval(event.createdAt)),
+            reason: event.deletionReason,
+            authorPubkey: event.pubkey
+        )
         
-        for eventId in event.deletedEventIds {
-            deletions[eventId] = DeletionInfo(
-                deletionEventId: event.id,
-                deletionTimestamp: timestamp,
-                reason: reason,
-                authorPubkey: event.pubkey
-            )
+        // Every request is kept. Were a later one to take the place of an
+        // earlier one, a stranger's request for an event would hide the
+        // author's own.
+        for eventId in event.deletedEventIds where deletions[eventId]?.contains(where: { $0.deletionEventId == event.id }) != true {
+            deletions[eventId, default: []].append(info)
+        }
+        for coordinate in event.deletedEventCoordinates where coordinateDeletions[coordinate]?.contains(where: { $0.deletionEventId == event.id }) != true {
+            coordinateDeletions[coordinate, default: []].append(info)
         }
     }
     
-    /// Check if an event has been deleted
+    /// Check if anyone has requested that the event with an id be deleted
+    ///
+    /// This cannot tell whether the request came from the event's author,
+    /// which is what makes a request count. With the event in hand, use
+    /// ``isDeleted(_:)-(NostrEvent)``.
     public func isDeleted(_ eventId: EventID) -> Bool {
-        deletions[eventId] != nil
+        deletions[eventId]?.isEmpty == false
+    }
+    
+    /// Check if an event has been deleted by its author
+    public func isDeleted(_ event: NostrEvent) -> Bool {
+        deletionInfo(for: event) != nil
     }
     
     /// Get deletion info for an event
+    ///
+    /// The first request that named the id, whoever made it; see
+    /// ``deletionInfo(for:)-(NostrEvent)``.
     public func deletionInfo(for eventId: EventID) -> DeletionInfo? {
-        deletions[eventId]
+        deletions[eventId]?.first
+    }
+    
+    /// Get the deletion request that the author of `event` made for it, if
+    /// there is one: by the event's id, or, for a replaceable event, by its
+    /// coordinate, which covers the versions that existed when the request
+    /// was made.
+    public func deletionInfo(for event: NostrEvent) -> DeletionInfo? {
+        // A deletion request cannot be deleted (NIP-09).
+        guard !event.isDeletionEvent else { return nil }
+        
+        if let byId = deletions[event.id]?.first(where: { $0.authorPubkey == event.pubkey }) {
+            return byId
+        }
+        
+        let identifier = event.tags.first { $0.count >= 2 && $0[0] == "d" }?[1] ?? ""
+        return coordinateDeletions["\(event.kind):\(event.pubkey):\(identifier)"]?.first { info in
+            info.authorPubkey == event.pubkey
+                && TimeInterval(event.createdAt) <= info.deletionTimestamp.timeIntervalSince1970
+        }
     }
     
     /// Remove deletion tracking for an event
@@ -176,5 +242,6 @@ public struct DeletionTracker: Sendable {
     /// Clear all deletion tracking
     public mutating func clear() {
         deletions.removeAll()
+        coordinateDeletions.removeAll()
     }
 }

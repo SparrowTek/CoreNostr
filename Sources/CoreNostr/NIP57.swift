@@ -308,7 +308,7 @@ public struct ZapStats: Sendable {
             receipt.tags.contains { $0.count >= 2 && $0[0] == "e" && $0[1] == eventId }
         }
         
-        let totalAmount = eventZaps.compactMap { $0.zapAmount }.reduce(0, +)
+        let totalAmount = total(of: eventZaps.compactMap { $0.zapAmount })
         
         return (eventZaps.count, totalAmount)
     }
@@ -320,9 +320,22 @@ public struct ZapStats: Sendable {
             receipt.tags.contains { $0.count >= 2 && $0[0] == "p" && $0[1] == pubkey }
         }
         
-        let totalAmount = userZaps.compactMap { $0.zapAmount }.reduce(0, +)
+        let totalAmount = total(of: userZaps.compactMap { $0.zapAmount })
         
         return (userZaps.count, totalAmount)
+    }
+    
+    /// Adds up amounts read from zap receipts.
+    ///
+    /// A receipt is an event, and whoever wrote it chose the amount in it. So
+    /// an amount that is not above zero is not counted, and a total too large
+    /// for an `Int64` stops at the largest one instead of trapping.
+    private static func total(of amounts: some Sequence<Int64>) -> Int64 {
+        amounts.reduce(0) { total, amount in
+            guard amount > 0 else { return total }
+            let (sum, overflowed) = total.addingReportingOverflow(amount)
+            return overflowed ? .max : sum
+        }
     }
     
     /// Get top zappers for an event or user
@@ -335,12 +348,13 @@ public struct ZapStats: Sendable {
                 continue
             }
             
-            zapperTotals[senderPubkey, default: 0] += amount
+            zapperTotals[senderPubkey] = total(of: [zapperTotals[senderPubkey] ?? 0, amount])
         }
         
         return zapperTotals
+            .filter { $0.value > 0 }
             .sorted { $0.value > $1.value }
-            .prefix(limit)
+            .prefix(max(0, limit))
             .map { ($0.key, $0.value) }
     }
 }

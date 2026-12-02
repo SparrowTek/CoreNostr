@@ -237,6 +237,119 @@ struct NIP46Tests {
         #expect(empty.result == "")
     }
 
+    @Test("A response whose result is present and null still decodes")
+    func responseWithNullResult() throws {
+        // How some signers say "nothing to change" to `switch_relays`.
+        let response = try JSONDecoder().decode(NIP46.Response.self, from: Data(#"{"id":"1","result":null}"#.utf8))
+        #expect(response.id == "1")
+        #expect(response.result == nil)
+        #expect(response.error == nil)
+    }
+
+    // MARK: - connect parameters
+
+    @Test("connect parameters keep their positions when earlier ones are left out")
+    func connectParameterPositions() throws {
+        let metadata = NIP46.ClientMetadata(name: "My Client", url: "https://client.example.com")
+        let metadataJSON = #"{"name":"My Client","url":"https://client.example.com"}"#
+
+        #expect(NIP46.connectRequest(signerPubkey: signerPubkey).params == [signerPubkey])
+        #expect(NIP46.connectRequest(signerPubkey: signerPubkey, secret: "abc").params == [signerPubkey, "abc"])
+        #expect(
+            NIP46.connectRequest(signerPubkey: signerPubkey, permissions: [NIP46.Permission(method: .ping)]).params
+                == [signerPubkey, "", "ping"]
+        )
+        // Metadata is the fourth parameter, so the two before it are written
+        // out even when there is nothing to put in them.
+        #expect(
+            NIP46.connectRequest(signerPubkey: signerPubkey, metadata: metadata).params
+                == [signerPubkey, "", "", metadataJSON]
+        )
+        #expect(
+            NIP46.connectRequest(
+                signerPubkey: signerPubkey,
+                secret: "abc",
+                permissions: [NIP46.Permission(method: .signEvent, kind: 1)],
+                metadata: metadata
+            ).params == [signerPubkey, "abc", "sign_event:1", metadataJSON]
+        )
+    }
+
+    @Test("Client metadata round-trips through the connect parameter")
+    func clientMetadataRoundTrip() throws {
+        let metadata = NIP46.ClientMetadata(
+            name: "My Client",
+            url: "https://client.example.com",
+            image: "https://client.example.com/icon.png"
+        )
+        #expect(NIP46.ClientMetadata(connectParameter: try metadata.connectParameter()) == metadata)
+
+        // Every field is optional.
+        #expect(NIP46.ClientMetadata(connectParameter: "{}") == NIP46.ClientMetadata())
+        #expect(NIP46.ClientMetadata(connectParameter: #"{"name":"Only a name"}"#)?.name == "Only a name")
+    }
+
+    @Test("Client metadata that is not an object is not metadata", arguments: [
+        "",
+        "My Client",
+        #""My Client""#,
+        "[]",
+        "null",
+        "42"
+    ])
+    func malformedClientMetadata(parameter: String) {
+        #expect(NIP46.ClientMetadata(connectParameter: parameter) == nil)
+    }
+
+    @Test("Client metadata fields of the wrong type are left empty")
+    func clientMetadataFieldTypes() throws {
+        let metadata = try #require(
+            NIP46.ClientMetadata(connectParameter: #"{"name":42,"url":["https://client.example.com"],"image":"icon.png"}"#)
+        )
+        #expect(metadata == NIP46.ClientMetadata(image: "icon.png"))
+    }
+
+    // MARK: - switch_relays and logout
+
+    @Test("The session methods use the names the spec gives them")
+    func sessionMethodNames() {
+        #expect(NIP46.switchRelaysRequest().method == "switch_relays")
+        #expect(NIP46.switchRelaysRequest().params.isEmpty)
+        #expect(NIP46.logoutRequest().method == "logout")
+        #expect(NIP46.logoutRequest().params.isEmpty)
+        #expect(NIP46.Method(rawValue: "switch_relays") == .switchRelays)
+        #expect(NIP46.Method(rawValue: "logout") == .logout)
+    }
+
+    @Test("A switch_relays result round-trips")
+    func switchRelaysResultRoundTrip() throws {
+        let relays = ["wss://relay.example.com", "wss://relay2.example.com/path"]
+        let result = try NIP46.switchRelaysResult(relays)
+
+        #expect(result == #"["wss://relay.example.com","wss://relay2.example.com/path"]"#)
+        #expect(NIP46.relays(fromSwitchRelaysResult: result) == relays)
+    }
+
+    @Test("A switch_relays result that names no usable relays means no change", arguments: [
+        "null",
+        "[]",
+        "ack",
+        "",
+        #"{"relays":["wss://relay.example.com"]}"#,
+        #"["https://not-a-relay.example.com","not a url"]"#,
+        #"[1,2,3]"#
+    ])
+    func switchRelaysResultWithoutRelays(result: String) {
+        #expect(NIP46.relays(fromSwitchRelaysResult: result) == nil)
+    }
+
+    @Test("A switch_relays result keeps the relays that are usable")
+    func switchRelaysResultFiltersRelays() {
+        let result = #"["wss://relay.example.com","https://not-a-relay.example.com","ws://localhost:7777"]"#
+        #expect(NIP46.relays(fromSwitchRelaysResult: result) == ["wss://relay.example.com", "ws://localhost:7777"])
+        #expect(NIP46.relays(fromSwitchRelaysResult: nil) == nil)
+    }
+
     @Test("A request does not decode as a response")
     func requestIsNotAResponse() throws {
         let request = NIP46.connectRequest(signerPubkey: signerPubkey, secret: "abc")

@@ -17,8 +17,11 @@ public struct BIP32: Sendable {
     public static let hardenedOffset: UInt32 = 0x80000000
 
     /// Return the hardened version of a BIP32 child index.
+    ///
+    /// Hardening sets the index's top bit. An index that already has it set
+    /// is hardened already and comes back unchanged.
     public static func hardened(_ index: UInt32) -> UInt32 {
-        index + hardenedOffset
+        index | hardenedOffset
     }
 
     /// Extended key structure
@@ -153,6 +156,14 @@ public struct BIP32: Sendable {
             throw NostrError.keyDerivationFailed(
                 path: "child index \(index)",
                 reason: "Derived private key has unexpected length \(childKey.count)"
+            )
+        }
+
+        // BIP32 keeps the depth in one byte.
+        guard parent.depth < UInt8.max else {
+            throw NostrError.keyDerivationFailed(
+                path: "child index \(index)",
+                reason: "The derivation path is deeper than BIP32 allows"
             )
         }
 

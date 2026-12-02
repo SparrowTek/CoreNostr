@@ -6,7 +6,11 @@ import CryptoKit
 
 public struct BIP39: Sendable {
     /// Complete BIP39 English wordlist (2048 words)
-    private static let wordlist: [String] = [
+    ///
+    /// `internal` rather than private so that the tests can hold it, word for
+    /// word, against the reference list: one wrong word here would derive
+    /// wrong keys from every phrase that uses it.
+    static let wordlist: [String] = [
         "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse",
         "access", "accident", "account", "accuse", "achieve", "acid", "acoustic", "acquire", "across", "act",
         "action", "actor", "actress", "actual", "adapt", "add", "addict", "address", "adjust", "admit",
@@ -279,15 +283,112 @@ public struct BIP39: Sendable {
         return words.joined(separator: " ")
     }
 
+    // MARK: - Reading a Mnemonic
+
+    /// Where each word sits in the list, for looking a word up.
+    private static let wordIndices: [String: Int] = Dictionary(
+        wordlist.enumerated().map { ($0.element, $0.offset) },
+        uniquingKeysWith: { first, _ in first }
+    )
+
+    /// Word counts a BIP-39 mnemonic can have.
+    private static let validWordCounts: Set<Int> = [12, 15, 18, 21, 24]
+
+    /// The words of a mnemonic as a person wrote it: lowercased, and split on
+    /// whatever whitespace is between them.
+    private static func words(of mnemonic: String) -> [String] {
+        mnemonic.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    /// Converts a mnemonic phrase back to the entropy it encodes
+    ///
+    /// The inverse of ``entropyToMnemonic(_:)``, and the check that a phrase
+    /// is a real one: the right number of words, every word from the list,
+    /// and a checksum that matches. Case and spacing do not matter.
+    ///
+    /// - Parameter mnemonic: Mnemonic words separated by whitespace
+    /// - Returns: The 16 to 32 bytes of entropy
+    /// - Throws: ``NostrError/validationError(field:reason:)`` saying what is
+    ///   wrong with the phrase. The error never contains any of its words.
+    public static func mnemonicToEntropy(_ mnemonic: String) throws -> Data {
+        let words = Self.words(of: mnemonic)
+        guard validWordCounts.contains(words.count) else {
+            throw NostrError.validationError(
+                field: "mnemonic",
+                reason: "Expected 12, 15, 18, 21 or 24 words, found \(words.count)"
+            )
+        }
+
+        // Each word stands for 11 bits: its place in the list.
+        let bits = try words.enumerated().flatMap { position, word -> [Bool] in
+            guard let index = wordIndices[word] else {
+                throw NostrError.validationError(
+                    field: "mnemonic",
+                    reason: "Word \(position + 1) is not in the BIP-39 word list"
+                )
+            }
+            return index.bits(11)
+        }
+
+        // One bit in every 33 is checksum; the rest is the entropy.
+        let checksumLength = bits.count / 33
+        let entropyBits = bits.dropLast(checksumLength)
+        let entropy = Data(stride(from: 0, to: entropyBits.count, by: 8).map { start in
+            entropyBits[start..<start + 8].reduce(UInt8(0)) { byte, bit in byte << 1 | (bit ? 1 : 0) }
+        })
+
+        // The checksum is the start of the entropy's hash.
+        let checksum = Data(SHA256.hash(data: entropy)).prefix(1).flatMap { $0.bits(8) }.prefix(checksumLength)
+        guard bits.suffix(checksumLength).elementsEqual(checksum) else {
+            throw NostrError.validationError(
+                field: "mnemonic",
+                reason: "The checksum does not match: a word is wrong, missing or out of place"
+            )
+        }
+
+        return entropy
+    }
+
+    /// Checks that a phrase is a valid BIP-39 mnemonic
+    /// - Parameter mnemonic: Mnemonic words separated by whitespace
+    /// - Throws: ``NostrError/validationError(field:reason:)`` if it is not
+    public static func validateMnemonic(_ mnemonic: String) throws {
+        _ = try mnemonicToEntropy(mnemonic)
+    }
+
+    /// Whether a phrase is a valid BIP-39 mnemonic
+    /// - Parameter mnemonic: Mnemonic words separated by whitespace
+    public static func isValidMnemonic(_ mnemonic: String) -> Bool {
+        (try? mnemonicToEntropy(mnemonic)) != nil
+    }
+
     /// Converts mnemonic phrase to seed
+    ///
+    /// The phrase is checked first. A seed can be derived from any string at
+    /// all, so a phrase with one word mistyped would otherwise quietly yield
+    /// the keys of some other, empty wallet rather than an error.
+    ///
     /// - Parameters:
-    ///   - mnemonic: Space-separated mnemonic words
+    ///   - mnemonic: Mnemonic words separated by whitespace. Case and spacing
+    ///     do not matter: the seed is derived from the words in lowercase,
+    ///     one space apart.
     ///   - passphrase: Optional passphrase (default: empty)
+    ///   - validate: Whether to refuse a phrase that is not a valid mnemonic
+    ///     (default). Pass `false` only for a phrase from a word list this
+    ///     library does not have — BIP-39 defines several, and only the
+    ///     English one is built in. Nothing then tells a mistyped phrase from
+    ///     a right one.
     /// - Returns: 64-byte seed for key derivation
     /// - Throws: NostrError if invalid mnemonic
-    public static func mnemonicToSeed(_ mnemonic: String, passphrase: String = "") throws -> Data {
-        let normalizedMnemonic = mnemonic.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedPassphrase = "mnemonic" + passphrase
+    public static func mnemonicToSeed(_ mnemonic: String, passphrase: String = "", validate: Bool = true) throws -> Data {
+        if validate {
+            try validateMnemonic(mnemonic)
+        }
+
+        // Both go in as NFKD, as BIP-39 specifies, so that the same
+        // passphrase typed on two keyboards gives the same seed.
+        let normalizedMnemonic = words(of: mnemonic).joined(separator: " ").decomposedStringWithCompatibilityMapping
+        let normalizedPassphrase = ("mnemonic" + passphrase).decomposedStringWithCompatibilityMapping
 
         // PBKDF2 with HMAC-SHA512
         let mnemonicData = Data(normalizedMnemonic.utf8)
@@ -313,6 +414,16 @@ public struct BIP39: Sendable {
     public static func generateMnemonic(strength: Int = 256) throws -> String {
         let entropy = try generateEntropy(strength: strength)
         return try entropyToMnemonic(entropy)
+    }
+}
+
+// MARK: - Bits
+
+private extension BinaryInteger {
+    /// The lowest `count` bits of the value, the most significant of them
+    /// first.
+    func bits(_ count: Int) -> [Bool] {
+        (0..<count).reversed().map { self >> $0 & 1 == 1 }
     }
 }
 
