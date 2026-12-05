@@ -340,6 +340,121 @@ public enum NIP17 {
         
         return try keyPair.signEvent(event)
     }
+    
+    // MARK: - With a signer
+    
+    /// Creates the gift wraps of a private direct message, with a ``NostrSigner`` doing the
+    /// sender's signing and encrypting.
+    ///
+    /// The message is sealed once per recipient and once for the sender, so the signer is
+    /// asked for one NIP-44 encryption and one signature for each of them. With a remote
+    /// signer every one of those is a round trip that may wait for approval.
+    ///
+    /// - Parameters:
+    ///   - content: The message text
+    ///   - signer: Whoever signs for the sender
+    ///   - recipientPublicKeys: Who the message is for
+    ///   - replyTo: The id of the message this one answers
+    ///   - subject: The conversation's title
+    ///   - relayUrls: A relay hint per recipient public key
+    ///   - createdAt: When the message was written (the rumor's own timestamp)
+    /// - Returns: One gift wrap for each recipient, in order, then one for the sender
+    public static func createDirectMessage(
+        content: String,
+        signer: any NostrSigner,
+        recipientPublicKeys: [String],
+        replyTo: String? = nil,
+        subject: String? = nil,
+        relayUrls: [String: String] = [:],
+        createdAt: Date = Date()
+    ) async throws -> [NostrEvent] {
+        guard !recipientPublicKeys.isEmpty else {
+            throw DMError.invalidRecipients
+        }
+        
+        guard !content.isEmpty else {
+            throw DMError.invalidMessage
+        }
+        
+        let sender = try await signer.publicKey()
+        
+        var tags: [[String]] = recipientPublicKeys.map { recipient in
+            relayUrls[recipient].map { ["p", recipient, $0] } ?? ["p", recipient]
+        }
+        if let replyTo {
+            tags.append(["e", replyTo])
+        }
+        if let subject {
+            tags.append(["subject", subject])
+        }
+        
+        // The rumor: a kind 14 event that is never signed
+        let rumor = NostrEvent(
+            unvalidatedId: "",
+            pubkey: sender,
+            createdAt: Int64(createdAt.timeIntervalSince1970),
+            kind: EventKind.directMessage,
+            tags: tags,
+            content: content,
+            sig: ""
+        )
+        
+        var giftWraps: [NostrEvent] = []
+        for recipient in recipientPublicKeys + [sender] {
+            let seal = try await NIP59.createSeal(
+                rumor: rumor,
+                signer: signer,
+                sender: sender,
+                recipientPublicKey: recipient
+            )
+            giftWraps.append(try NIP59.createGiftWrap(
+                seal: seal,
+                recipientPublicKey: recipient,
+                relayUrl: recipient == sender ? nil : relayUrls[recipient]
+            ))
+        }
+        return giftWraps
+    }
+    
+    /// Opens a gift-wrapped direct message with a ``NostrSigner``.
+    ///
+    /// Costs the signer two NIP-44 decryptions.
+    ///
+    /// - Parameters:
+    ///   - giftWrap: The gift wrap (kind 1059) addressed to the signer's identity
+    ///   - signer: Whoever decrypts for the recipient
+    /// - Returns: The message (an unsigned kind 14 or 15 event) and who sent it
+    public static func receiveDirectMessage(
+        _ giftWrap: NostrEvent,
+        signer: any NostrSigner
+    ) async throws -> (message: NostrEvent, senderPubkey: String) {
+        let (rumor, seal) = try await NIP59.unwrapAndOpen(giftWrap, signer: signer)
+        
+        guard rumor.kind == EventKind.directMessage ||
+              rumor.kind == EventKind.fileMessage else {
+            throw DMError.invalidMessage
+        }
+        
+        guard rumor.pubkey == seal.pubkey else {
+            throw DMError.invalidSender
+        }
+        
+        return (rumor, seal.pubkey)
+    }
+    
+    /// The kind 10050 event that names the relays an identity receives private messages on,
+    /// as a template for a ``NostrSigner``.
+    public static func inboxPreferenceTemplate(
+        relayUrls: [String],
+        createdAt: Date = Date()
+    ) -> UnsignedEvent {
+        UnsignedEvent(
+            kind: EventKind.dmInboxPreference,
+            content: "",
+            tags: relayUrls.map { ["relay", $0] },
+            createdAt: createdAt
+        )
+    }
 }
 
 // MARK: - EventKind Constants

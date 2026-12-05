@@ -89,6 +89,21 @@ public enum ListItem: Sendable, Equatable {
     }
     
     /// Initialize from a tag array
+    /// The kinds whose relays are listed in `relay` tags (NIP-51): blocked relays, search
+    /// relays, DM relays and relay sets. Everywhere else a relay — or, in bookmarks, any
+    /// URL — is an `r` tag.
+    public static let kindsListingRelaysInRelayTags: Set<Int> = [10006, 10007, 10050, 30002]
+    
+    /// The tag for this item in a list of the given kind.
+    ///
+    /// The same as ``toTag()`` except for relays in the kinds NIP-51 gives a `relay` tag.
+    public func toTag(inListOfKind kind: Int) -> [String] {
+        if case .relay(let url) = self, Self.kindsListingRelaysInRelayTags.contains(kind) {
+            return ["relay", url]
+        }
+        return toTag()
+    }
+    
     public init?(fromTag tag: [String]) {
         guard tag.count >= 2 else { return nil }
         
@@ -105,7 +120,8 @@ public enum ListItem: Sendable, Equatable {
         case "t":
             self = .hashtag(tag[1])
             
-        case "r":
+        case "relay", "r":
+            // `r` is what older versions of this package wrote.
             self = .relay(tag[1])
             
         case "a":
@@ -203,7 +219,7 @@ public extension CoreNostr {
         _ list: StandardList,
         keyPair: KeyPair
     ) throws -> NostrEvent {
-        var tags = list.publicItems.map { $0.toTag() }
+        var tags = list.publicItems.map { $0.toTag(inListOfKind: list.kind.rawValue) }
         tags.append(contentsOf: list.metadata)
         
         let event = NostrEvent(
@@ -237,7 +253,7 @@ public extension CoreNostr {
         }
         
         // Add all public items
-        tags.append(contentsOf: list.publicItems.map { $0.toTag() })
+        tags.append(contentsOf: list.publicItems.map { $0.toTag(inListOfKind: list.kind.rawValue) })
         
         // Add any additional metadata
         tags.append(contentsOf: list.metadata)

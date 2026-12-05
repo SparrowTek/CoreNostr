@@ -29,7 +29,8 @@ public enum ReactionContent: Sendable, Equatable {
     /// Initialize from the content string of a reaction event
     public init(from content: String) {
         switch content {
-        case "+":
+        case "+", "":
+            // NIP-25: "+" or an empty string is a like.
             self = .plus
         case "-":
             self = .minus
@@ -212,8 +213,10 @@ public extension NostrEvent {
         let eTags = tags.filter { $0.count >= 2 && $0[0] == "e" }
         let pTags = tags.filter { $0.count >= 2 && $0[0] == "p" }
         
-        guard let eTag = eTags.first,
-              let pTag = pTags.first else {
+        // NIP-25: the event reacted to is the last `e` tag and its author the
+        // last `p` tag — earlier ones are there for the thread's sake.
+        guard let eTag = eTags.last,
+              let pTag = pTags.last else {
             return nil
         }
         

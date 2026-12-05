@@ -48,11 +48,17 @@ public struct Filter: Codable, Sendable {
     /// Search filter for full-text search across event content (NIP-50)
     public var search: String?
     
-    private enum CodingKeys: String, CodingKey {
-        case ids, authors, kinds, since, until, limit, search
-        case e = "#e"
-        case p = "#p"
-    }
+    /// Filter by any other tag, keyed by the tag's name without the `#`.
+    ///
+    /// NIP-01 lets a filter carry one `#<single letter>` condition per indexed tag:
+    /// `["t": ["nostr"]]` asks for events with a `t` tag whose value is `nostr`,
+    /// `["d": ["my-article"]]` for an addressable event's identifier, `["E": [id]]` for
+    /// the comments of a root (NIP-22). An event matches a condition when at least one of
+    /// its tags of that name has one of the listed values.
+    ///
+    /// `e` and `p` have properties of their own (``e``, ``p``). An `"e"` or `"p"` entry here
+    /// is merged with them when the filter is encoded, so both spellings work.
+    public var tags: [String: [String]]?
     
     /// Creates a filter with the specified criteria.
     ///
@@ -66,6 +72,7 @@ public struct Filter: Codable, Sendable {
     ///   - e: Referenced event IDs to match
     ///   - p: Referenced public keys to match
     ///   - search: Full-text search query (NIP-50)
+    ///   - tags: Conditions on other tags, keyed by tag name without the `#` (see ``tags``)
     public init(
         ids: [EventID]? = nil,
         authors: [PublicKey]? = nil,
@@ -75,7 +82,8 @@ public struct Filter: Codable, Sendable {
         limit: Int? = nil,
         e: [String]? = nil,
         p: [String]? = nil,
-        search: String? = nil
+        search: String? = nil,
+        tags: [String: [String]]? = nil
     ) {
         self.ids = ids
         self.authors = authors
@@ -86,6 +94,118 @@ public struct Filter: Codable, Sendable {
         self.e = e
         self.p = p
         self.search = search
+        self.tags = tags
+    }
+}
+
+// MARK: - Tag conditions
+
+extension Filter {
+    /// Every tag condition of this filter by tag name: ``e``, ``p`` and ``tags`` as one dictionary.
+    ///
+    /// Where a name appears both as a property and in ``tags`` the values are joined, the
+    /// property's first, without duplicates.
+    public var tagConditions: [String: [String]] {
+        var conditions = tags ?? [:]
+        for (name, values) in [("e", e), ("p", p)] {
+            guard let values else { continue }
+            guard let listed = conditions[name] else {
+                conditions[name] = values
+                continue
+            }
+            var seen = Set(values)
+            conditions[name] = values + listed.filter { seen.insert($0).inserted }
+        }
+        return conditions
+    }
+    
+    /// Whether `event` satisfies this filter, as a relay would decide it (NIP-01).
+    ///
+    /// Every condition that is present has to hold; a list condition holds when the event
+    /// matches one of its values. ``limit`` is not a property of a single event and
+    /// ``search`` cannot be judged without the relay's index — both are ignored here.
+    public func matches(_ event: NostrEvent) -> Bool {
+        if let ids, !ids.contains(event.id) { return false }
+        if let authors, !authors.contains(event.pubkey) { return false }
+        if let kinds, !kinds.contains(event.kind) { return false }
+        if let since, event.createdAt < since { return false }
+        if let until, event.createdAt > until { return false }
+        
+        for (name, values) in tagConditions {
+            let wanted = Set(values)
+            let carriesOne = event.tags.contains { tag in
+                tag.count >= 2 && tag[0] == name && wanted.contains(tag[1])
+            }
+            guard carriesOne else { return false }
+        }
+        return true
+    }
+}
+
+// MARK: - Codable
+
+extension Filter {
+    /// A coding key for the fixed members and for `#<tag name>` members alike.
+    private struct Key: CodingKey {
+        static let ids = Key("ids")
+        static let authors = Key("authors")
+        static let kinds = Key("kinds")
+        static let since = Key("since")
+        static let until = Key("until")
+        static let limit = Key("limit")
+        static let search = Key("search")
+        
+        static func tag(_ name: String) -> Key { Key("#" + name) }
+        
+        let stringValue: String
+        var intValue: Int? { nil }
+        
+        init(_ stringValue: String) { self.stringValue = stringValue }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+        
+        /// The tag name of a `#<name>` key; nil for the fixed members.
+        var tagName: String? {
+            guard stringValue.hasPrefix("#"), stringValue.count > 1 else { return nil }
+            return String(stringValue.dropFirst())
+        }
+    }
+    
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: Key.self)
+        ids = try container.decodeIfPresent([EventID].self, forKey: .ids)
+        authors = try container.decodeIfPresent([PublicKey].self, forKey: .authors)
+        kinds = try container.decodeIfPresent([Int].self, forKey: .kinds)
+        since = try container.decodeIfPresent(Int64.self, forKey: .since)
+        until = try container.decodeIfPresent(Int64.self, forKey: .until)
+        limit = try container.decodeIfPresent(Int.self, forKey: .limit)
+        search = try container.decodeIfPresent(String.self, forKey: .search)
+        
+        var others: [String: [String]] = [:]
+        for key in container.allKeys {
+            guard let name = key.tagName,
+                  let values = try container.decodeIfPresent([String].self, forKey: key) else { continue }
+            switch name {
+            case "e": e = values
+            case "p": p = values
+            default: others[name] = values
+            }
+        }
+        tags = others.isEmpty ? nil : others
+    }
+    
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encodeIfPresent(ids, forKey: .ids)
+        try container.encodeIfPresent(authors, forKey: .authors)
+        try container.encodeIfPresent(kinds, forKey: .kinds)
+        try container.encodeIfPresent(since, forKey: .since)
+        try container.encodeIfPresent(until, forKey: .until)
+        try container.encodeIfPresent(limit, forKey: .limit)
+        try container.encodeIfPresent(search, forKey: .search)
+        for (name, values) in tagConditions where !name.isEmpty {
+            try container.encode(values, forKey: .tag(name))
+        }
     }
 }
 

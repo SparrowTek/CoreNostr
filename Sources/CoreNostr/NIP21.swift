@@ -50,18 +50,12 @@ public enum NostrURI: Sendable, Equatable {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         
         // Remove known prefixes if present and normalize leading slashes
-        let rawContent: String
-        if trimmed.hasPrefix("nostr://") {
-            rawContent = String(trimmed.dropFirst("nostr://".count))
-        } else if trimmed.hasPrefix("nostr:/") {
-            rawContent = String(trimmed.dropFirst("nostr:/".count))
-        } else if trimmed.hasPrefix("nostr:") {
-            rawContent = String(trimmed.dropFirst("nostr:".count))
-        } else if trimmed.hasPrefix("web+nostr:") {
-            rawContent = String(trimmed.dropFirst("web+nostr:".count))
-        } else {
-            rawContent = trimmed
+        // A URI scheme is case-insensitive (RFC 3986): "Nostr:" and "NOSTR:"
+        // are the same scheme as "nostr:".
+        let prefix = ["nostr://", "nostr:/", "nostr:", "web+nostr:"].first { candidate in
+            trimmed.count >= candidate.count && trimmed.prefix(candidate.count).lowercased() == candidate
         }
+        let rawContent = prefix.map { String(trimmed.dropFirst($0.count)) } ?? trimmed
         let content = rawContent.trimmingLeadingSlashes()
         
         // Try to decode as bech32 entity

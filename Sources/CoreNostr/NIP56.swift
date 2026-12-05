@@ -107,6 +107,29 @@ public enum NIP56 {
         return try reporterKeyPair.signEvent(event)
     }
     
+    /// A report (kind 1984) as a template for a ``NostrSigner``.
+    ///
+    /// - Parameters:
+    ///   - reportedPubkey: The account being reported — or the author of the reported event
+    ///   - reportedEventId: The event being reported, when it is one
+    ///   - reportType: The reason
+    ///   - content: Anything the reporter wants to add
+    ///   - createdAt: When the report was made
+    /// - Returns: The unsigned report
+    public static func reportTemplate(
+        reportedPubkey: PublicKey,
+        reportedEventId: EventID? = nil,
+        reportType: ReportType,
+        content: String = "",
+        createdAt: Date = Date()
+    ) -> UnsignedEvent {
+        var tags: [[String]] = [["p", reportedPubkey, reportType.rawValue]]
+        if let reportedEventId {
+            tags.append(["e", reportedEventId, reportType.rawValue])
+        }
+        return UnsignedEvent(kind: reportEventKind, content: content, tags: tags, createdAt: createdAt)
+    }
+    
     /// Parses a report from an event.
     ///
     /// - Parameter event: The event to parse

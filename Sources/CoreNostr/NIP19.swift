@@ -635,7 +635,9 @@ public extension Bech32Entity {
                     pubkey = value.hex
                 }
             case .relay:
-                if let relay = String(data: value, encoding: .utf8) {
+                // A hint is only a hint: one that is not a relay URL is
+                // left out rather than allowed to spoil the entity.
+                if let relay = String(data: value, encoding: .utf8), Validation.isValidRelayURL(relay) {
                     relays.append(relay)
                 }
             default:
@@ -681,7 +683,9 @@ public extension Bech32Entity {
                     eventId = value.hex
                 }
             case .relay:
-                if let relay = String(data: value, encoding: .utf8) {
+                // A hint is only a hint: one that is not a relay URL is
+                // left out rather than allowed to spoil the entity.
+                if let relay = String(data: value, encoding: .utf8), Validation.isValidRelayURL(relay) {
                     relays.append(relay)
                 }
             case .author:
@@ -739,7 +743,9 @@ public extension Bech32Entity {
                     identifier = id
                 }
             case .relay:
-                if let relay = String(data: value, encoding: .utf8) {
+                // A hint is only a hint: one that is not a relay URL is
+                // left out rather than allowed to spoil the entity.
+                if let relay = String(data: value, encoding: .utf8), Validation.isValidRelayURL(relay) {
                     relays.append(relay)
                 }
             case .author:

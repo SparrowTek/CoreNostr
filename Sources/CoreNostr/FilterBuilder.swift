@@ -221,6 +221,36 @@ public struct FilterBuilder: Sendable {
         return mentioning([pubkey])
     }
     
+    // MARK: - Other tags
+    
+    /// Filters by a tag of any name (`#<name>` in NIP-01).
+    ///
+    /// `e` and `p` go to the filter's dedicated properties; every other name is added to
+    /// ``Filter/tags``. Calling it again for the same name replaces that name's values.
+    /// - Parameters:
+    ///   - name: The tag name without the `#`, for example `"t"` or `"d"`
+    ///   - values: The values to match
+    /// - Returns: The builder for chaining
+    public func tagged(_ name: String, _ values: [String]) -> FilterBuilder {
+        var builder = self
+        switch name {
+        case "e": builder.filter.e = values
+        case "p": builder.filter.p = values
+        default: builder.filter.tags = (builder.filter.tags ?? [:]).merging([name: values]) { _, new in new }
+        }
+        return builder
+    }
+    
+    /// Filters by hashtags (`t` tags). A leading `#` is dropped and the tag is lower-cased,
+    /// which is how NIP-24 says hashtags are written.
+    /// - Parameter hashtags: The hashtags to match
+    /// - Returns: The builder for chaining
+    public func hashtags(_ hashtags: [String]) -> FilterBuilder {
+        tagged("t", hashtags.map { hashtag in
+            (hashtag.hasPrefix("#") ? String(hashtag.dropFirst()) : hashtag).lowercased()
+        })
+    }
+    
     // MARK: - Search
     
     /// Adds a search query (NIP-50)

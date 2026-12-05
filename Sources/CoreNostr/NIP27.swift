@@ -83,7 +83,7 @@ public struct NostrReference: Sendable, Equatable {
 /// Utilities for processing text with nostr: references
 public struct NostrTextProcessor: Sendable {
     /// Regular expression to find nostr: URIs in text
-    private static let nostrURIPattern = #"nostr:(npub|nsec|note|nprofile|nevent|nrelay|naddr)1[023456789acdefghjklmnpqrstuvwxyz]+"#
+    private static let nostrURIPattern = #"(?i:nostr):(npub|nsec|note|nprofile|nevent|nrelay|naddr)1[023456789acdefghjklmnpqrstuvwxyz]+"#
     
     /// Find all nostr: references in text
     public static func findReferences(in text: String) -> [(reference: NostrReference, range: Range<String.Index>)] {

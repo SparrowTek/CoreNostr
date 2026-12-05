@@ -292,7 +292,9 @@ public struct EventBuilder: Sendable {
     /// - Returns: The builder for chaining
     public func hashtag(_ tag: String) -> EventBuilder {
         var builder = self
-        let cleanTag = tag.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        // NIP-24: the value of a `t` tag is lower-case.
+        let cleanTag = tag.trimmingCharacters(in: CharacterSet(charactersIn: "#")).lowercased()
+        guard !cleanTag.isEmpty, !builder.tags.contains(["t", cleanTag]) else { return builder }
         builder.tags.append(["t", cleanTag])
         return builder
     }
@@ -422,6 +424,36 @@ public struct EventBuilder: Sendable {
         
         return event
     }
+    
+    /// The event as a template: everything but an author and a signature.
+    ///
+    /// Hand it to a ``NostrSigner``, or keep it until one can be asked.
+    /// - Returns: The unsigned template
+    /// - Throws: NostrError if the kind, content, timestamp or tags are not valid
+    public func template() throws -> UnsignedEvent {
+        let template = UnsignedEvent(kind: kind, content: content, tags: tags, createdAt: createdAt ?? Date())
+        
+        guard Validation.isValidEventKind(kind) else {
+            throw NostrError.unsupportedEventKind(kind: kind)
+        }
+        try Validation.validateContent(content)
+        try Validation.validateTimestamp(template.created_at)
+        try Validation.validateTagSchema(tags: tags, for: kind)
+        
+        return template
+    }
+    
+    /// Builds the event and has `signer` sign it.
+    ///
+    /// The signer may be in another app or on another device, so this can take as long as
+    /// its user takes to approve.
+    /// - Parameter signer: Whoever signs for the author
+    /// - Returns: The signed NostrEvent, checked against what was asked for
+    /// - Throws: NostrError if building fails, ``SignerError`` if the signer's answer does
+    ///   not hold up, or the signer's own error
+    public func build(with signer: any NostrSigner) async throws -> NostrEvent {
+        try await signer.signChecked(try template())
+    }
 }
 
 // MARK: - Convenience Extensions
@@ -435,7 +467,9 @@ public extension EventBuilder {
         var builder = EventBuilder.text(text)
         
         // Extract hashtags
-        let hashtagPattern = #"#(\w+)"#
+        // A hashtag starts a word: the "#" of a URL fragment
+        // (https://example.com/page#section) follows other characters.
+        let hashtagPattern = #"(?<![\w/#&=.:?-])#(\w+)"#
         if let regex = try? NSRegularExpression(pattern: hashtagPattern) {
             let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
             for match in matches {

@@ -116,6 +116,27 @@ public extension CoreNostr {
     }
     
     /// Create an authentication response for a challenge
+    /// The kind 22242 event that answers a relay's challenge, as a template for a
+    /// ``NostrSigner``.
+    ///
+    /// - Parameter challenge: The challenge a relay sent
+    /// - Returns: The unsigned authentication event
+    /// - Throws: ``AuthenticationError/challengeExpired`` if the challenge is too old
+    static func authenticationTemplate(challenge: AuthChallenge) throws -> UnsignedEvent {
+        guard challenge.isValid else {
+            throw AuthenticationError.challengeExpired
+        }
+        
+        return UnsignedEvent(
+            kind: EventKind.clientAuthentication.rawValue,
+            content: "",
+            tags: [
+                ["relay", normalizeRelayURL(challenge.relayURL)],
+                ["challenge", challenge.challenge]
+            ]
+        )
+    }
+    
     static func authenticate(
         challenge: AuthChallenge,
         keyPair: KeyPair

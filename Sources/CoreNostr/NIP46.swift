@@ -446,7 +446,7 @@ public enum NIP46 {
     /// An unsigned event to be sent for remote signing.
     ///
     /// Contains only the fields needed for signing, without id, pubkey, or sig.
-    public struct UnsignedEvent: Sendable, Codable {
+    public struct UnsignedEvent: Sendable, Codable, Equatable, Hashable {
         public let kind: Int
         public let content: String
         public let tags: [[String]]

@@ -146,6 +146,24 @@ public extension CoreNostr {
     }
     
     /// Create a relay list metadata event from relay URLs
+    /// A relay list (kind 10002) as a template for a ``NostrSigner``.
+    ///
+    /// - Parameters:
+    ///   - metadata: The relays and what each is used for
+    ///   - createdAt: When the list was made
+    /// - Returns: The unsigned relay list
+    static func relayListTemplate(
+        _ metadata: RelayListMetadata,
+        createdAt: Date = Date()
+    ) -> UnsignedEvent {
+        UnsignedEvent(
+            kind: EventKind.relayList.rawValue,
+            content: "",
+            tags: metadata.relays.map { $0.toTag() },
+            createdAt: createdAt
+        )
+    }
+    
     static func createRelayListMetadata(
         readWrite: [String] = [],
         readOnly: [String] = [],

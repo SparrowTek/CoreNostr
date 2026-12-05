@@ -69,19 +69,7 @@ public enum NIP59 {
             throw GiftWrapError.invalidEvent
         }
         
-        // Serialize the rumor event. A rumor has an id like any event, and
-        // no `sig` field at all — not an empty one.
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let eventData = try encoder.encode(Rumor(
-            id: event.calculateId(),
-            pubkey: event.pubkey,
-            createdAt: event.createdAt,
-            kind: event.kind,
-            tags: event.tags,
-            content: event.content
-        ))
-        let eventJSON = String(decoding: eventData, as: UTF8.self)
+        let eventJSON = try rumorJSON(for: event)
         
         // Encrypt the rumor using NIP-44
         let encryptedContent = try NIP44.encrypt(
@@ -188,20 +176,7 @@ public enum NIP59 {
             senderPublicKey: giftWrap.pubkey
         )
         
-        // Parse the seal event
-        guard let sealData = decryptedContent.data(using: .utf8) else {
-            throw GiftWrapError.invalidEvent
-        }
-        
-        let decoder = JSONDecoder()
-        let seal = try decoder.decode(NostrEvent.self, from: sealData)
-        
-        // Verify it's a seal event
-        guard seal.kind == EventKind.seal else {
-            throw GiftWrapError.invalidEvent
-        }
-        
-        return seal
+        return try seal(fromDecrypted: decryptedContent)
     }
     
     /// Open a seal event
@@ -233,9 +208,152 @@ public enum NIP59 {
             senderPublicKey: seal.pubkey
         )
         
+        return try rumor(fromDecrypted: decryptedContent, sealedBy: seal)
+    }
+    
+    /// Opens a gift wrap and the seal inside it in one step.
+    ///
+    /// - Parameters:
+    ///   - giftWrap: The gift wrap event
+    ///   - recipientKeyPair: The recipient's key pair
+    /// - Returns: The rumor and the seal that vouches for it
+    public static func unwrapAndOpen(
+        _ giftWrap: NostrEvent,
+        recipientKeyPair: KeyPair
+    ) throws -> (rumor: NostrEvent, seal: NostrEvent) {
+        let seal = try unwrapGift(giftWrap, recipientKeyPair: recipientKeyPair)
+        let rumor = try openSeal(seal, recipientKeyPair: recipientKeyPair)
+        return (rumor, seal)
+    }
+    
+    // MARK: - With a signer
+    
+    /// Creates a seal (kind 13) for a rumor, signed and encrypted by a ``NostrSigner``.
+    ///
+    /// Costs the signer one NIP-44 encryption and one signature.
+    ///
+    /// - Parameters:
+    ///   - event: The rumor: an event by the signer's identity that has no signature
+    ///   - signer: Whoever signs for the sender
+    ///   - recipientPublicKey: Who the seal is for
+    /// - Returns: The signed seal
+    public static func createSeal(
+        rumor event: NostrEvent,
+        signer: any NostrSigner,
+        recipientPublicKey: String
+    ) async throws -> NostrEvent {
+        try await createSeal(
+            rumor: event,
+            signer: signer,
+            sender: try await signer.publicKey(),
+            recipientPublicKey: recipientPublicKey
+        )
+    }
+    
+    /// The same, for a caller that already asked the signer who it is — a message to five
+    /// people is six seals, and need not be six questions about the sender's key.
+    static func createSeal(
+        rumor event: NostrEvent,
+        signer: any NostrSigner,
+        sender: PublicKey,
+        recipientPublicKey: String
+    ) async throws -> NostrEvent {
+        guard event.sig.isEmpty, event.pubkey == sender else {
+            throw GiftWrapError.invalidEvent
+        }
+        
+        let encryptedContent = try await signer.nip44Encrypt(try rumorJSON(for: event), to: recipientPublicKey)
+        let template = UnsignedEvent(
+            kind: EventKind.seal,
+            content: encryptedContent,
+            tags: [], // No tags in seal
+            createdAt: randomizedTimestamp()
+        )
+        let seal = try await signer.signChecked(template, as: sender)
+        
+        // NIP-59: a seal's tags MUST be empty. A signer that added any has
+        // not made a seal.
+        guard seal.tags.isEmpty else {
+            throw GiftWrapError.signingFailed
+        }
+        return seal
+    }
+    
+    /// Decrypts a gift wrap (kind 1059) with a ``NostrSigner`` and returns the seal inside.
+    ///
+    /// Costs the signer one NIP-44 decryption.
+    public static func unwrapGift(
+        _ giftWrap: NostrEvent,
+        signer: any NostrSigner
+    ) async throws -> NostrEvent {
+        guard giftWrap.kind == EventKind.giftWrap else {
+            throw GiftWrapError.invalidEvent
+        }
+        return try seal(fromDecrypted: try await signer.nip44Decrypt(giftWrap.content, from: giftWrap.pubkey))
+    }
+    
+    /// Decrypts a seal (kind 13) with a ``NostrSigner`` and returns the rumor inside.
+    ///
+    /// Costs the signer one NIP-44 decryption. The seal's signature is checked first, and
+    /// the rumor has to be by the seal's author.
+    public static func openSeal(
+        _ seal: NostrEvent,
+        signer: any NostrSigner
+    ) async throws -> NostrEvent {
+        guard seal.kind == EventKind.seal, (try? KeyPair.verifyEvent(seal)) == true else {
+            throw GiftWrapError.invalidEvent
+        }
+        return try rumor(
+            fromDecrypted: try await signer.nip44Decrypt(seal.content, from: seal.pubkey),
+            sealedBy: seal
+        )
+    }
+    
+    /// Opens a gift wrap and the seal inside it with a ``NostrSigner``: two decryptions.
+    public static func unwrapAndOpen(
+        _ giftWrap: NostrEvent,
+        signer: any NostrSigner
+    ) async throws -> (rumor: NostrEvent, seal: NostrEvent) {
+        let seal = try await unwrapGift(giftWrap, signer: signer)
+        let rumor = try await openSeal(seal, signer: signer)
+        return (rumor, seal)
+    }
+    
+    // MARK: - Shared steps
+    
+    /// A rumor as the JSON that goes into a seal. A rumor has an id like any
+    /// event, and no `sig` field at all — not an empty one.
+    private static func rumorJSON(for event: NostrEvent) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let eventData = try encoder.encode(Rumor(
+            id: event.calculateId(),
+            pubkey: event.pubkey,
+            createdAt: event.createdAt,
+            kind: event.kind,
+            tags: event.tags,
+            content: event.content
+        ))
+        return String(decoding: eventData, as: UTF8.self)
+    }
+    
+    /// The seal a gift wrap's decrypted content holds.
+    private static func seal(fromDecrypted json: String) throws -> NostrEvent {
+        let seal = try JSONDecoder().decode(NostrEvent.self, from: Data(json.utf8))
+        
+        // Verify it's a seal event
+        guard seal.kind == EventKind.seal else {
+            throw GiftWrapError.invalidEvent
+        }
+        
+        return seal
+    }
+    
+    /// The rumor a seal's decrypted content holds.
+    private static func rumor(fromDecrypted json: String, sealedBy seal: NostrEvent) throws -> NostrEvent {
         // Parse the rumor. It is an unsigned event, so it is not decoded as
         // a signed one: that would demand a `sig` no rumor should have.
-        let rumor = try JSONDecoder().decode(Rumor.self, from: Data(decryptedContent.utf8))
+        let rumor = try JSONDecoder().decode(Rumor.self, from: Data(json.utf8))
         
         // The seal is what vouches for the rumor, and it vouches only for
         // its own author's words.
@@ -269,20 +387,6 @@ public enum NIP59 {
             content: rumor.content,
             sig: ""
         )
-    }
-    
-    /// Convenience method to unwrap and open a gift wrap in one step
-    /// - Parameters:
-    ///   - giftWrap: The gift wrap event
-    ///   - recipientKeyPair: The recipient's key pair
-    /// - Returns: The original rumor event and the seal
-    public static func unwrapAndOpen(
-        _ giftWrap: NostrEvent,
-        recipientKeyPair: KeyPair
-    ) throws -> (rumor: NostrEvent, seal: NostrEvent) {
-        let seal = try unwrapGift(giftWrap, recipientKeyPair: recipientKeyPair)
-        let rumor = try openSeal(seal, recipientKeyPair: recipientKeyPair)
-        return (rumor, seal)
     }
     
     /// Generate a randomized timestamp up to 2 days in the past.
