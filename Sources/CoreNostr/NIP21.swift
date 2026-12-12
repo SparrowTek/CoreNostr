@@ -58,8 +58,10 @@ public enum NostrURI: Sendable, Equatable {
         let rawContent = prefix.map { String(trimmed.dropFirst($0.count)) } ?? trimmed
         let content = rawContent.trimmingLeadingSlashes()
         
-        // Try to decode as bech32 entity
-        if let entity = try? Bech32Entity(from: content) {
+        // Try to decode as bech32 entity. A string all in upper case is the same entity
+        // as in lower case, and is kept in lower case: one entity, one spelling.
+        if let entity = try? Bech32Entity(from: rawContent.trimmingLeadingSlashes()) {
+            let content = content.lowercased()
             switch entity {
             case .npub(_):
                 self = .profile(content)

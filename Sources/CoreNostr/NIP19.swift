@@ -245,61 +245,96 @@ public struct Bech32: Sendable {
     /// - Returns: Bech32-encoded string
     /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` if encoding fails
     public static func encode(hrp: String, data: Data) throws -> String {
-        let values = try convertBits(from: Array(data), fromBits: 8, toBits: 5, pad: true)
-        let checksum = createChecksum(hrp: hrp, values: values)
-        let combined = values + checksum
-        
-        let encoded = combined.map { charset[charset.index(charset.startIndex, offsetBy: Int($0))] }
-        return hrp + "1" + String(encoded)
+        let words = try convertBits(from: Array(data), fromBits: 8, toBits: 5, pad: true)
+        return try encode(hrp: hrp, words: words)
     }
-    
+
+    /// Encodes five-bit groups as they are, for formats whose payload is not a whole number of
+    /// bytes (a Lightning invoice is one).
+    ///
+    /// - Parameters:
+    ///   - hrp: The human-readable part.
+    ///   - words: The payload, every value below 32.
+    /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` for a value of 32 or more, or an unusable HRP.
+    public static func encode(hrp: String, words: [UInt8]) throws -> String {
+        let hrp = hrp.lowercased()
+        try validate(hrp: hrp)
+        guard words.allSatisfy({ $0 < 32 }) else {
+            throw NostrError.invalidBech32(entity: "bech32", reason: "A value does not fit in five bits")
+        }
+        let combined = words + createChecksum(hrp: hrp, values: words)
+        return hrp + "1" + String(decoding: combined.map { alphabet[Int($0)] }, as: UTF8.self)
+    }
+
     /// Decodes a bech32 string into its components.
+    ///
+    /// A string that mixes upper and lower case is refused, as BIP-173 requires: the checksum
+    /// only protects a string that is all one or all the other.
     ///
     /// - Parameter string: The bech32-encoded string to decode
     /// - Returns: A tuple containing the HRP and decoded data
     /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` if decoding fails or checksum is invalid
     public static func decode(_ string: String) throws -> (hrp: String, data: Data) {
-        guard let separatorIndex = string.lastIndex(of: "1") else {
-            throw NostrError.invalidBech32(entity: "bech32", reason: "No separator character '1' found")
-        }
-        
-        let hrp = String(string[..<separatorIndex]).lowercased()
-        let dataString = String(string[string.index(after: separatorIndex)...]).lowercased()
-        
-        // Verify charset
-        for char in dataString {
-            guard charset.contains(char) else {
-                throw NostrError.invalidBech32(entity: "bech32", reason: "Invalid character '\(char)' in HRP")
-            }
-        }
-        
-        // Convert to values
-        let values = try dataString.map { char -> UInt8 in
-            guard let index = charset.firstIndex(of: char) else {
-                throw NostrError.invalidBech32(entity: "bech32", reason: "Invalid character found in data part")
-            }
-            return UInt8(charset.distance(from: charset.startIndex, to: index))
-        }
-        
-        // Verify checksum
-        guard values.count >= 6 else {
-            throw NostrError.invalidBech32(entity: "bech32", reason: "Data part too short for valid checksum")
-        }
-        
-        let checksumLength = 6
-        let dataValues = Array(values.dropLast(checksumLength))
-        let checksum = Array(values.suffix(checksumLength))
-        let expectedChecksum = createChecksum(hrp: hrp, values: dataValues)
-        
-        guard checksum == expectedChecksum else {
-            throw NostrError.invalidBech32(entity: "bech32", reason: "Checksum verification failed")
-        }
-        
-        // Convert back to bytes
-        let bytes = try convertBits(from: dataValues, fromBits: 5, toBits: 8, pad: false)
+        let (hrp, words) = try decodeWords(string)
+        let bytes = try convertBits(from: words, fromBits: 5, toBits: 8, pad: false)
         return (hrp, Data(bytes))
     }
-    
+
+    /// Decodes a bech32 string into its HRP and its five-bit groups, checksum verified and removed.
+    ///
+    /// Unlike ``decode(_:)`` this does not regroup the payload into bytes, so it also reads
+    /// formats whose payload is not a whole number of bytes. There is no limit on the length.
+    ///
+    /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` if decoding fails or the checksum is invalid
+    public static func decodeWords(_ string: String) throws -> (hrp: String, words: [UInt8]) {
+        let bytes = Array(string.utf8)
+        let hasLowercase = bytes.contains { (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) }
+        let hasUppercase = bytes.contains { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) }
+        guard !(hasLowercase && hasUppercase) else {
+            throw NostrError.invalidBech32(entity: "bech32", reason: "Mixed upper and lower case")
+        }
+
+        let lowercased = string.lowercased()
+        guard let separatorIndex = lowercased.lastIndex(of: "1") else {
+            throw NostrError.invalidBech32(entity: "bech32", reason: "No separator character '1' found")
+        }
+
+        let hrp = String(lowercased[..<separatorIndex])
+        try validate(hrp: hrp)
+
+        let values = try lowercased[lowercased.index(after: separatorIndex)...].utf8.map { byte -> UInt8 in
+            guard let value = alphabetValues[byte] else {
+                throw NostrError.invalidBech32(entity: "bech32", reason: "Invalid character found in data part")
+            }
+            return value
+        }
+
+        let checksumLength = 6
+        guard values.count >= checksumLength else {
+            throw NostrError.invalidBech32(entity: "bech32", reason: "Data part too short for valid checksum")
+        }
+
+        let words = Array(values.dropLast(checksumLength))
+        guard Array(values.suffix(checksumLength)) == createChecksum(hrp: hrp, values: words) else {
+            throw NostrError.invalidBech32(entity: "bech32", reason: "Checksum verification failed")
+        }
+
+        return (hrp, words)
+    }
+
+    /// The alphabet as bytes, and the value of each of its characters.
+    private static let alphabet = Array(charset.utf8)
+    private static let alphabetValues: [UInt8: UInt8] = Dictionary(
+        uniqueKeysWithValues: zip(alphabet, UInt8(0)...)
+    )
+
+    /// A human-readable part is one or more printable ASCII characters.
+    private static func validate(hrp: String) throws {
+        guard !hrp.isEmpty, hrp.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw NostrError.invalidBech32(entity: "bech32", reason: "Invalid human-readable part")
+        }
+    }
+
     /// Polymod calculation for checksum
     private static func polymod(_ values: [UInt8]) -> UInt32 {
         var chk: UInt32 = 1
@@ -328,21 +363,12 @@ public struct Bech32: Sendable {
     
     /// Expand HRP for checksum calculation
     private static func hrpExpand(_ hrp: String) -> [UInt8] {
-        var ret: [UInt8] = []
-        for char in hrp {
-            let value = char.asciiValue ?? 0
-            ret.append(value >> 5)
-        }
-        ret.append(0)
-        for char in hrp {
-            let value = char.asciiValue ?? 0
-            ret.append(value & 31)
-        }
-        return ret
+        let bytes = Array(hrp.utf8)
+        return bytes.map { $0 >> 5 } + [0] + bytes.map { $0 & 31 }
     }
     
     /// Convert between bit groups
-    private static func convertBits(from: [UInt8], fromBits: Int, toBits: Int, pad: Bool) throws -> [UInt8] {
+    static func convertBits(from: [UInt8], fromBits: Int, toBits: Int, pad: Bool) throws -> [UInt8] {
         var acc = 0
         var bits = 0
         var ret: [UInt8] = []
@@ -381,8 +407,8 @@ public extension Bech32Entity {
     /// Encodes this entity to its bech32 string representation.
     ///
     /// The encoding format depends on the entity type:
-    /// - Simple entities (npub, nsec, note) are encoded directly
-    /// - Complex entities (nprofile, nevent, naddr) use TLV encoding
+    /// - Simple entities (npub, nsec, note) are the 32 bytes themselves
+    /// - Complex entities (nprofile, nevent, naddr, nrelay) use TLV encoding
     ///
     /// ## Example
     /// ```swift
@@ -392,52 +418,82 @@ public extension Bech32Entity {
     /// ```
     ///
     /// - Returns: The bech32-encoded string
-    /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` if encoding fails
+    /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` if encoding fails: a key or an
+    ///   id that is not 32 bytes of hex, a relay that is not a relay URL, a value too long
+    ///   for a TLV record
     var encoded: String {
         get throws {
             switch self {
             case .npub(let pubkey):
-                guard let data = Data(hex: pubkey) else {
-                    throw NostrError.invalidBech32(entity: "npub", reason: "Invalid hexadecimal format for public key")
-                }
-                return try Bech32.encode(hrp: Bech32.HRP.npub.rawValue, data: data)
-                
+                return try Bech32.encode(
+                    hrp: Bech32.HRP.npub.rawValue,
+                    data: Self.thirtyTwoBytes(hex: pubkey, entity: "npub", field: "A public key")
+                )
+
             case .nsec(let privkey):
-                guard let data = Data(hex: privkey) else {
-                    throw NostrError.invalidBech32(entity: "nsec", reason: "Invalid hexadecimal format for private key")
-                }
-                return try Bech32.encode(hrp: Bech32.HRP.nsec.rawValue, data: data)
-                
+                return try Bech32.encode(
+                    hrp: Bech32.HRP.nsec.rawValue,
+                    data: Self.thirtyTwoBytes(hex: privkey, entity: "nsec", field: "A private key")
+                )
+
             case .note(let eventId):
-                guard let data = Data(hex: eventId) else {
-                    throw NostrError.invalidBech32(entity: "note", reason: "Invalid hexadecimal format for event ID")
-                }
-                return try Bech32.encode(hrp: Bech32.HRP.note.rawValue, data: data)
-                
+                return try Bech32.encode(
+                    hrp: Bech32.HRP.note.rawValue,
+                    data: Self.thirtyTwoBytes(hex: eventId, entity: "note", field: "An event id")
+                )
+
             case .nprofile(let profile):
-                let tlv = try encodeTLV(profile: profile)
+                var tlv = Data()
+                try Self.append(.special, Self.thirtyTwoBytes(hex: profile.pubkey, entity: "nprofile", field: "A public key"), entity: "nprofile", to: &tlv)
+                for relay in profile.relays {
+                    try Self.append(.relay, Data(relay.utf8), entity: "nprofile", to: &tlv)
+                }
                 return try Bech32.encode(hrp: Bech32.HRP.nprofile.rawValue, data: tlv)
-                
+
             case .nevent(let event):
-                let tlv = try encodeTLV(event: event)
+                var tlv = Data()
+                try Self.append(.special, Self.thirtyTwoBytes(hex: event.eventId, entity: "nevent", field: "An event id"), entity: "nevent", to: &tlv)
+                for relay in event.relays ?? [] {
+                    try Self.append(.relay, Data(relay.utf8), entity: "nevent", to: &tlv)
+                }
+                if let author = event.author {
+                    try Self.append(.author, Self.thirtyTwoBytes(hex: author, entity: "nevent", field: "An author's public key"), entity: "nevent", to: &tlv)
+                }
+                if let kind = event.kind {
+                    try Self.append(.kind, Self.kindBytes(kind, entity: "nevent"), entity: "nevent", to: &tlv)
+                }
                 return try Bech32.encode(hrp: Bech32.HRP.nevent.rawValue, data: tlv)
-                
+
             case .nrelay(let url):
-                let data = Data(url.utf8)
-                return try Bech32.encode(hrp: Bech32.HRP.nrelay.rawValue, data: data)
-                
+                guard Validation.isValidRelayURL(url) else {
+                    throw NostrError.invalidBech32(entity: "nrelay", reason: "Not a relay URL")
+                }
+                var tlv = Data()
+                try Self.append(.special, Data(url.utf8), entity: "nrelay", to: &tlv)
+                return try Bech32.encode(hrp: Bech32.HRP.nrelay.rawValue, data: tlv)
+
             case .naddr(let addr):
-                let tlv = try encodeTLV(addr: addr)
+                var tlv = Data()
+                try Self.append(.special, Data(addr.identifier.utf8), entity: "naddr", to: &tlv)
+                for relay in addr.relays ?? [] {
+                    try Self.append(.relay, Data(relay.utf8), entity: "naddr", to: &tlv)
+                }
+                try Self.append(.author, Self.thirtyTwoBytes(hex: addr.pubkey, entity: "naddr", field: "A public key"), entity: "naddr", to: &tlv)
+                try Self.append(.kind, Self.kindBytes(addr.kind, entity: "naddr"), entity: "naddr", to: &tlv)
                 return try Bech32.encode(hrp: Bech32.HRP.naddr.rawValue, data: tlv)
             }
         }
     }
-    
+
     /// Creates a Bech32Entity by decoding a bech32 string.
     ///
     /// Automatically detects the entity type from the HRP and decodes accordingly.
     /// For complex entities (nprofile, nevent, naddr), TLV data is parsed to
     /// extract all embedded information.
+    ///
+    /// Where a TLV payload repeats a field that can only be there once — the profile's
+    /// key, the event's id, an author, a kind — the **first** one counts, as it does in
+    /// other implementations: one string then means the same thing everywhere.
     ///
     /// ## Example
     /// ```swift
@@ -454,49 +510,75 @@ public extension Bech32Entity {
     /// - Throws: ``NostrError/invalidBech32(entity:reason:)`` if decoding fails or format is invalid
     init(from string: String) throws {
         let (hrp, data) = try Bech32.decode(string)
-        
-        switch hrp {
-        case Bech32.HRP.npub.rawValue:
+
+        switch Bech32.HRP(rawValue: hrp) {
+        case .npub:
             guard data.count == 32 else {
                 throw NostrError.invalidBech32(entity: "npub", reason: "Public key must be 32 bytes, got \(data.count)")
             }
             self = .npub(data.hex)
-            
-        case Bech32.HRP.nsec.rawValue:
+
+        case .nsec:
             guard data.count == 32 else {
                 throw NostrError.invalidBech32(entity: "nsec", reason: "Private key must be 32 bytes, got \(data.count)")
             }
             self = .nsec(data.hex)
-            
-        case Bech32.HRP.note.rawValue:
+
+        case .note:
             guard data.count == 32 else {
                 throw NostrError.invalidBech32(entity: "note", reason: "Event ID must be 32 bytes, got \(data.count)")
             }
             self = .note(data.hex)
-            
-        case Bech32.HRP.nprofile.rawValue:
-            let profile = try Self.decodeTLVProfile(from: data)
-            self = .nprofile(profile)
-            
-        case Bech32.HRP.nevent.rawValue:
-            let event = try Self.decodeTLVEvent(from: data)
-            self = .nevent(event)
-            
-        case Bech32.HRP.nrelay.rawValue:
-            guard let url = String(data: data, encoding: .utf8) else {
+
+        case .nprofile:
+            let records = try Self.records(in: data)
+            guard let pubkey = Self.first(.special, in: records), pubkey.count == 32 else {
+                throw NostrError.invalidBech32(entity: "nprofile", reason: "Missing required public key field")
+            }
+            self = .nprofile(try NProfile(pubkey: pubkey.hex, relays: Self.relays(in: records)))
+
+        case .nevent:
+            let records = try Self.records(in: data)
+            guard let eventId = Self.first(.special, in: records), eventId.count == 32 else {
+                throw NostrError.invalidBech32(entity: "nevent", reason: "Missing required event ID field")
+            }
+            let relays = Self.relays(in: records)
+            let author = Self.first(.author, in: records).flatMap { $0.count == 32 ? $0.hex : nil }
+            self = .nevent(try NEvent(
+                eventId: eventId.hex,
+                relays: relays.isEmpty ? nil : relays,
+                // An author that is no public key is a hint that does not help, not a broken entity.
+                author: author.flatMap { Validation.isValidPublicKey($0) ? $0 : nil },
+                kind: Self.first(.kind, in: records).flatMap(Self.kind)
+            ))
+
+        case .nrelay:
+            // The relay sits in a TLV record. Strings made by earlier versions of this
+            // library hold the bare address instead; those are still read.
+            let records = (try? Self.records(in: data)) ?? []
+            let address = Self.first(.special, in: records) ?? data
+            guard let url = String(data: address, encoding: .utf8), Validation.isValidRelayURL(url) else {
                 throw NostrError.invalidBech32(entity: "nrelay", reason: "Invalid relay URL format")
             }
             self = .nrelay(url)
-            
-        case Bech32.HRP.naddr.rawValue:
-            let addr = try Self.decodeTLVAddr(from: data)
-            self = .naddr(addr)
-            
-        default:
+
+        case .naddr:
+            let records = try Self.records(in: data)
+            guard let identifier = Self.first(.special, in: records).flatMap({ String(data: $0, encoding: .utf8) }),
+                  let pubkey = Self.first(.author, in: records), pubkey.count == 32,
+                  let kind = Self.first(.kind, in: records).flatMap(Self.kind) else {
+                throw NostrError.invalidBech32(entity: "naddr", reason: "Missing required fields: identifier, pubkey, or kind")
+            }
+            let relays = Self.relays(in: records)
+            self = .naddr(try NAddr(identifier: identifier, pubkey: pubkey.hex, kind: kind, relays: relays.isEmpty ? nil : relays))
+
+        case nil:
             throw NostrError.invalidBech32(entity: "bech32", reason: "Unknown HRP prefix: '\(hrp)'. Expected npub, nsec, note, nprofile, nevent, nrelay, or naddr")
         }
     }
-    
+
+    // MARK: TLV
+
     /// TLV type definitions
     private enum TLVType: UInt8 {
         case special = 0
@@ -504,276 +586,72 @@ public extension Bech32Entity {
         case author = 2
         case kind = 3
     }
-    
-    /// Appends one TLV record, validating that the value fits the one-byte length field.
-    private func appendTLV(_ type: TLVType, value: Data, entity: String, field: String, to result: inout Data) throws {
-        guard value.count <= Int(UInt8.max) else {
-            throw NostrError.invalidBech32(entity: entity, reason: "\(field) exceeds the 255-byte TLV limit")
+
+    /// The bytes of a key or an id: exactly 32 of them, from exactly 64 hex characters.
+    private static func thirtyTwoBytes(hex: String, entity: String, field: String) throws -> Data {
+        guard hex.utf8.count == 64, let data = Data(hex: hex), data.count == 32 else {
+            throw NostrError.invalidBech32(entity: entity, reason: "\(field) is 32 bytes: 64 hexadecimal characters")
         }
-        result.append(type.rawValue)
-        result.append(UInt8(value.count))
-        result.append(value)
+        return data
     }
 
-    /// Encodes a kind as the fixed 4-byte big-endian value NIP-19 specifies.
-    private func kindTLVValue(_ kind: Int, entity: String) throws -> Data {
+    /// A kind as the 4-byte big-endian value NIP-19 specifies.
+    private static func kindBytes(_ kind: Int, entity: String) throws -> Data {
         guard let kindValue = UInt32(exactly: kind) else {
             throw NostrError.invalidBech32(entity: entity, reason: "Kind must fit in an unsigned 32-bit integer")
         }
         return withUnsafeBytes(of: kindValue.bigEndian) { Data($0) }
     }
 
-    /// Encode TLV for nprofile
-    private func encodeTLV(profile: NProfile) throws -> Data {
-        var result = Data()
-
-        // Add pubkey (special = 0)
-        result.append(TLVType.special.rawValue)
-        result.append(32) // length
-        guard let pubkeyData = Data(hex: profile.pubkey) else {
-            throw NostrError.invalidBech32(entity: "nprofile", reason: "Invalid hexadecimal format for public key")
+    /// Appends one TLV record. A value has to fit the one-byte length field.
+    private static func append(_ type: TLVType, _ value: Data, entity: String, to payload: inout Data) throws {
+        guard let length = UInt8(exactly: value.count) else {
+            throw NostrError.invalidBech32(entity: entity, reason: "A value exceeds the 255-byte TLV limit")
         }
-        result.append(pubkeyData)
-
-        // Add relays
-        for relay in profile.relays {
-            try appendTLV(.relay, value: Data(relay.utf8), entity: "nprofile", field: "Relay URL", to: &result)
-        }
-
-        return result
+        payload.append(type.rawValue)
+        payload.append(length)
+        payload.append(value)
     }
-    
-    /// Encode TLV for nevent
-    private func encodeTLV(event: NEvent) throws -> Data {
-        var result = Data()
-        
-        // Add event ID (special = 0)
-        result.append(TLVType.special.rawValue)
-        result.append(32) // length
-        guard let eventIdData = Data(hex: event.eventId) else {
-            throw NostrError.invalidBech32(entity: "nevent", reason: "Invalid hexadecimal format for event ID")
-        }
-        result.append(eventIdData)
-        
-        // Add relays
-        if let relays = event.relays {
-            for relay in relays {
-                try appendTLV(.relay, value: Data(relay.utf8), entity: "nevent", field: "Relay URL", to: &result)
-            }
-        }
 
-        // Add author
-        if let author = event.author {
-            result.append(TLVType.author.rawValue)
-            result.append(32) // length
-            guard let authorData = Data(hex: author) else {
-                throw NostrError.invalidBech32(entity: "nevent", reason: "Invalid hexadecimal format for author public key")
-            }
-            result.append(authorData)
-        }
-
-        // Add kind (fixed 4-byte big-endian per NIP-19)
-        if let kind = event.kind {
-            try appendTLV(.kind, value: kindTLVValue(kind, entity: "nevent"), entity: "nevent", field: "Kind", to: &result)
-        }
-
-        return result
-    }
-    
-    /// Encode TLV for naddr
-    private func encodeTLV(addr: NAddr) throws -> Data {
-        var result = Data()
-
-        // Add identifier (special = 0)
-        try appendTLV(.special, value: Data(addr.identifier.utf8), entity: "naddr", field: "Identifier", to: &result)
-
-        // Add relays
-        if let relays = addr.relays {
-            for relay in relays {
-                try appendTLV(.relay, value: Data(relay.utf8), entity: "naddr", field: "Relay URL", to: &result)
-            }
-        }
-
-        // Add author
-        result.append(TLVType.author.rawValue)
-        result.append(32) // length
-        guard let pubkeyData = Data(hex: addr.pubkey) else {
-            throw NostrError.invalidBech32(entity: "naddr", reason: "Invalid hexadecimal format for public key")
-        }
-        result.append(pubkeyData)
-
-        // Add kind (fixed 4-byte big-endian per NIP-19)
-        try appendTLV(.kind, value: kindTLVValue(addr.kind, entity: "naddr"), entity: "naddr", field: "Kind", to: &result)
-
-        return result
-    }
-    
-    /// Decode TLV for nprofile
-    private static func decodeTLVProfile(from data: Data) throws -> NProfile {
-        var pubkey: String?
-        var relays: [String] = []
-        
-        var index = data.startIndex
-        while index < data.endIndex {
-            guard index + 2 <= data.endIndex else { break }
-            
-            guard index < data.count, index + 1 < data.count else { break }
-            let type = data[index]
-            let lengthByte = data[index + 1]
-            let length = Int(lengthByte)
-            index += 2
-            
-            guard index + length <= data.endIndex else {
+    /// The records of a TLV payload in the order they stand, without those of a type this
+    /// library has no name for (NIP-19 has readers ignore them).
+    private static func records(in payload: Data) throws -> [(type: TLVType, value: Data)] {
+        var records: [(type: TLVType, value: Data)] = []
+        var rest = payload[...]
+        while let type = rest.first {
+            guard let length = rest.dropFirst().first.map(Int.init), rest.count >= 2 + length else {
                 throw NostrError.invalidBech32(entity: "TLV", reason: "Invalid TLV format: insufficient data for length")
             }
-            
-            let value = data[index..<index + length]
-            
-            switch TLVType(rawValue: type) {
-            case .special:
-                if length == 32 {
-                    pubkey = value.hex
-                }
-            case .relay:
-                // A hint is only a hint: one that is not a relay URL is
-                // left out rather than allowed to spoil the entity.
-                if let relay = String(data: value, encoding: .utf8), Validation.isValidRelayURL(relay) {
-                    relays.append(relay)
-                }
-            default:
-                break
+            if let type = TLVType(rawValue: type) {
+                records.append((type, Data(rest.dropFirst(2).prefix(length))))
             }
-            
-            index += length
+            rest = rest.dropFirst(2 + length)
         }
-        
-        guard let pubkey = pubkey else {
-            throw NostrError.invalidBech32(entity: "nprofile", reason: "Missing required public key field")
-        }
-        
-        return try NProfile(pubkey: pubkey, relays: relays)
+        return records
     }
-    
-    /// Decode TLV for nevent
-    private static func decodeTLVEvent(from data: Data) throws -> NEvent {
-        var eventId: String?
-        var relays: [String] = []
-        var author: String?
-        var kind: Int?
-        
-        var index = data.startIndex
-        while index < data.endIndex {
-            guard index + 2 <= data.endIndex else { break }
-            
-            guard index < data.count, index + 1 < data.count else { break }
-            let type = data[index]
-            let lengthByte = data[index + 1]
-            let length = Int(lengthByte)
-            index += 2
-            
-            guard index + length <= data.endIndex else {
-                throw NostrError.invalidBech32(entity: "TLV", reason: "Invalid TLV format: insufficient data for length")
-            }
-            
-            let value = data[index..<index + length]
-            
-            switch TLVType(rawValue: type) {
-            case .special:
-                if length == 32 {
-                    eventId = value.hex
-                }
-            case .relay:
-                // A hint is only a hint: one that is not a relay URL is
-                // left out rather than allowed to spoil the entity.
-                if let relay = String(data: value, encoding: .utf8), Validation.isValidRelayURL(relay) {
-                    relays.append(relay)
-                }
-            case .author:
-                if length == 32 {
-                    author = value.hex
-                }
-            case .kind:
-                if length <= 4 {
-                    var kindValue: UInt32 = 0
-                    for byte in value {
-                        kindValue = (kindValue << 8) | UInt32(byte)
-                    }
-                    kind = Int(kindValue)
-                }
-            default:
-                break
-            }
-            
-            index += length
-        }
-        
-        guard let eventId = eventId else {
-            throw NostrError.invalidBech32(entity: "nevent", reason: "Missing required event ID field")
-        }
-        
-        return try NEvent(eventId: eventId, relays: relays.isEmpty ? nil : relays, author: author, kind: kind)
+
+    /// The value of the first record of a type.
+    private static func first(_ type: TLVType, in records: [(type: TLVType, value: Data)]) -> Data? {
+        records.first { $0.type == type }?.value
     }
-    
-    /// Decode TLV for naddr
-    private static func decodeTLVAddr(from data: Data) throws -> NAddr {
-        var identifier: String?
-        var relays: [String] = []
-        var pubkey: String?
-        var kind: Int?
-        
-        var index = data.startIndex
-        while index < data.endIndex {
-            guard index + 2 <= data.endIndex else { break }
-            
-            guard index < data.count, index + 1 < data.count else { break }
-            let type = data[index]
-            let lengthByte = data[index + 1]
-            let length = Int(lengthByte)
-            index += 2
-            
-            guard index + length <= data.endIndex else {
-                throw NostrError.invalidBech32(entity: "TLV", reason: "Invalid TLV format: insufficient data for length")
+
+    /// Every relay hint that is a relay URL. A hint is only a hint: one that is not a relay
+    /// URL is left out rather than allowed to spoil the entity.
+    private static func relays(in records: [(type: TLVType, value: Data)]) -> [String] {
+        records.compactMap { record in
+            guard record.type == .relay, let relay = String(data: record.value, encoding: .utf8),
+                  Validation.isValidRelayURL(relay) else {
+                return nil
             }
-            
-            let value = data[index..<index + length]
-            
-            switch TLVType(rawValue: type) {
-            case .special:
-                if let id = String(data: value, encoding: .utf8) {
-                    identifier = id
-                }
-            case .relay:
-                // A hint is only a hint: one that is not a relay URL is
-                // left out rather than allowed to spoil the entity.
-                if let relay = String(data: value, encoding: .utf8), Validation.isValidRelayURL(relay) {
-                    relays.append(relay)
-                }
-            case .author:
-                if length == 32 {
-                    pubkey = value.hex
-                }
-            case .kind:
-                if length <= 4 {
-                    var kindValue: UInt32 = 0
-                    for byte in value {
-                        kindValue = (kindValue << 8) | UInt32(byte)
-                    }
-                    kind = Int(kindValue)
-                }
-            default:
-                break
-            }
-            
-            index += length
+            return relay
         }
-        
-        guard let identifier = identifier,
-              let pubkey = pubkey,
-              let kind = kind else {
-            throw NostrError.invalidBech32(entity: "naddr", reason: "Missing required fields: identifier, relay, pubkey, or kind")
-        }
-        
-        return try NAddr(identifier: identifier, pubkey: pubkey, kind: kind, relays: relays.isEmpty ? nil : relays)
+    }
+
+    /// A kind from its big-endian bytes. NIP-19 writes four; shorter values are read too.
+    /// `nil` as well where the value does not fit an `Int` (a 32-bit platform).
+    private static func kind(from value: Data) -> Int? {
+        guard (1...4).contains(value.count) else { return nil }
+        return Int(exactly: value.reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
     }
 }
 

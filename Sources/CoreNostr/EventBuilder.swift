@@ -20,11 +20,13 @@ public struct EventBuilder: Sendable {
     
     // MARK: - Initialization
     
-    /// Creates a new event builder
+    /// Creates a builder for an event of any kind.
+    ///
+    /// The factory methods below cover the common kinds; this is for all the others.
     /// - Parameters:
     ///   - kind: The event kind
     ///   - content: The event content
-    private init(kind: Int, content: String = "") {
+    public init(kind: Int, content: String = "") {
         self.kind = kind
         self.content = content
         self.tags = []
@@ -37,7 +39,7 @@ public struct EventBuilder: Sendable {
     /// - Parameter text: The text content
     /// - Returns: An EventBuilder configured for a text note
     public static func text(_ text: String) -> EventBuilder {
-        return EventBuilder(kind: 1, content: text)
+        return EventBuilder(kind: EventKind.textNote.rawValue, content: text)
     }
     
     /// Creates a metadata event (kind 0)
@@ -77,14 +79,14 @@ public struct EventBuilder: Sendable {
         guard let content = String(data: jsonData, encoding: .utf8) else {
             throw NostrError.serializationError(type: "metadata", reason: "Failed to encode as UTF-8")
         }
-        return EventBuilder(kind: 0, content: content)
+        return EventBuilder(kind: EventKind.setMetadata.rawValue, content: content)
     }
     
     /// Creates a contact list event (kind 3)
     /// - Parameter contacts: Array of public keys to follow
     /// - Returns: An EventBuilder configured for a contact list
     public static func contactList(_ contacts: [String] = []) -> EventBuilder {
-        var builder = EventBuilder(kind: 3)
+        var builder = EventBuilder(kind: EventKind.followList.rawValue)
         for contact in contacts {
             builder = builder.contact(pubkey: contact)
         }
@@ -95,25 +97,42 @@ public struct EventBuilder: Sendable {
     /// - Parameter eventIds: IDs of events to delete
     /// - Returns: An EventBuilder configured for deletion
     public static func deletion(_ eventIds: [String]) -> EventBuilder {
-        var builder = EventBuilder(kind: 5, content: "Deleted")
+        var builder = EventBuilder(kind: EventKind.deletion.rawValue, content: "Deleted")
         for eventId in eventIds {
             builder.tags.append(["e", eventId])
         }
         return builder
     }
     
-    /// Creates a repost event (kind 6)
+    /// Creates a repost event (kind 6) of a text note known only by its id.
+    ///
+    /// Prefer ``repost(_:relay:)`` where the note itself is at hand: it carries the note
+    /// along, names its author, and picks the right kind for what is not a text note.
     /// - Parameters:
     ///   - eventId: The event ID to repost
     ///   - relay: Optional relay URL where the event was seen
+    ///   - author: The author of the reposted note, for the `p` tag NIP-18 asks for
     /// - Returns: An EventBuilder configured for a repost
-    public static func repost(eventId: String, relay: String? = nil) -> EventBuilder {
-        var builder = EventBuilder(kind: 6)
-        var tag = ["e", eventId]
-        if let relay = relay {
-            tag.append(relay)
+    public static func repost(eventId: String, relay: String? = nil, author: String? = nil) -> EventBuilder {
+        var builder = EventBuilder(kind: EventKind.repost)
+        // NIP-18: the `e` tag carries a relay URL as its third entry.
+        builder.tags.append(["e", eventId, relay ?? ""])
+        if let author {
+            builder.tags.append(["p", author])
         }
-        builder.tags.append(tag)
+        return builder
+    }
+    
+    /// Creates a repost of an event: kind 6 for a text note, kind 16 for anything else
+    /// (NIP-18), with the event itself in the content unless it is protected (NIP-70).
+    /// - Parameters:
+    ///   - event: The event to repost
+    ///   - relay: A relay the event can be fetched from
+    /// - Returns: An EventBuilder configured for the repost
+    public static func repost(_ event: NostrEvent, relay: String? = nil) -> EventBuilder {
+        let template = NIP18.repostTemplate(of: event, relayHint: relay)
+        var builder = EventBuilder(kind: template.kind, content: template.content)
+        builder.tags = template.tags
         return builder
     }
     
@@ -123,7 +142,7 @@ public struct EventBuilder: Sendable {
     ///   - reaction: The reaction content (e.g., "+", "❤️")
     /// - Returns: An EventBuilder configured for a reaction
     public static func reaction(to eventId: String, reaction: String = "+") -> EventBuilder {
-        var builder = EventBuilder(kind: 7, content: reaction)
+        var builder = EventBuilder(kind: EventKind.reaction.rawValue, content: reaction)
         builder.tags.append(["e", eventId])
         return builder
     }
@@ -145,7 +164,7 @@ public struct EventBuilder: Sendable {
         image: String? = nil,
         publishedAt: Date? = nil
     ) -> EventBuilder {
-        var builder = EventBuilder(kind: 30023, content: content)
+        var builder = EventBuilder(kind: EventKind.longFormContent.rawValue, content: content)
         builder.tags.append(["d", identifier])
         builder.tags.append(["title", title])
         
@@ -156,7 +175,7 @@ public struct EventBuilder: Sendable {
             builder.tags.append(["image", image])
         }
         if let publishedAt = publishedAt {
-            builder.tags.append(["published_at", String(Int64(publishedAt.timeIntervalSince1970))])
+            builder.tags.append(["published_at", String(publishedAt.unixSeconds)])
         }
         
         return builder
@@ -182,7 +201,7 @@ public struct EventBuilder: Sendable {
         guard let content = String(data: jsonData, encoding: .utf8) else {
             throw NostrError.serializationError(type: "channel", reason: "Failed to encode as UTF-8")
         }
-        return EventBuilder(kind: 40, content: content)
+        return EventBuilder(kind: EventKind.channelCreation, content: content)
     }
     
     /// Creates a channel message event (kind 42)
@@ -192,7 +211,7 @@ public struct EventBuilder: Sendable {
     ///   - replyTo: Optional message ID to reply to
     /// - Returns: An EventBuilder configured for a channel message
     public static func channelMessage(in channelId: String, message: String, replyTo: String? = nil) -> EventBuilder {
-        var builder = EventBuilder(kind: 42, content: message)
+        var builder = EventBuilder(kind: EventKind.channelMessage, content: message)
         builder.tags.append(["e", channelId, "", "root"])
         
         if let replyTo = replyTo {
@@ -281,6 +300,10 @@ public struct EventBuilder: Sendable {
             tag.append(relay)
         }
         if let petname = petname {
+            if relay == nil {
+                // NIP-02: the petname is the fourth entry; the relay's place stays, empty.
+                tag.append("")
+            }
             tag.append(petname)
         }
         builder.tags.append(tag)
@@ -342,7 +365,7 @@ public struct EventBuilder: Sendable {
     /// - Returns: The builder for chaining
     public func expiration(_ date: Date) -> EventBuilder {
         var builder = self
-        let timestamp = String(Int64(date.timeIntervalSince1970))
+        let timestamp = String(date.unixSeconds)
         builder.tags.append(["expiration", timestamp])
         return builder
     }
@@ -497,4 +520,23 @@ public extension EventBuilder {
             .root(rootId)
             .reply(to: replyTo)
     }
+}
+
+// MARK: - EventKind Constants
+
+extension EventKind {
+    /// NIP-28: creation of a public chat channel
+    public static let channelCreation = 40
+
+    /// NIP-28: a channel's name, description and picture, as its creator last set them
+    public static let channelMetadata = 41
+
+    /// NIP-28: message in a channel
+    public static let channelMessage = 42
+
+    /// NIP-28: a message the author no longer wants to see
+    public static let channelHideMessage = 43
+
+    /// NIP-28: a user the author no longer wants to see in channels
+    public static let channelMuteUser = 44
 }

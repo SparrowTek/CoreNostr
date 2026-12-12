@@ -4,6 +4,11 @@ import Foundation
 /// https://github.com/nostr-protocol/nips/blob/master/11.md
 /// 
 /// Data models for relay metadata. The actual fetching is done by platform-specific code.
+///
+/// A relay's document is read for what is usable in it. Relays are written by many
+/// hands: a member of another shape than NIP-11 describes counts as missing, and an odd
+/// entry in a list is passed over, rather than making everything else the relay says
+/// about itself unreadable. Only what is no JSON object at all is no document.
 
 /// Relay information document structure
 public struct RelayInformation: Codable, Sendable {
@@ -55,6 +60,15 @@ public struct RelayInformation: Codable, Sendable {
     /// Icon URL
     public let icon: String?
     
+    /// Banner image URL
+    public let banner: String?
+    
+    /// Link to the relay's privacy policy
+    public let privacyPolicy: String?
+    
+    /// Link to the relay's terms of service
+    public let termsOfService: String?
+    
     private enum CodingKeys: String, CodingKey {
         case name, description, pubkey, contact
         case supportedNips = "supported_nips"
@@ -65,7 +79,49 @@ public struct RelayInformation: Codable, Sendable {
         case tags
         case postingPolicy = "posting_policy"
         case paymentsUrl = "payments_url"
-        case fees, icon
+        case fees, icon, banner
+        case privacyPolicy = "privacy_policy"
+        case termsOfService = "terms_of_service"
+    }
+    
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = container.lenient(.name)
+        description = container.lenient(.description)
+        pubkey = container.lenient(.pubkey)
+        contact = container.lenient(.contact)
+        // Some relays write the numbers as text.
+        supportedNips = container.lenientList(.supportedNips, of: NIPNumber.self)?.map(\.value)
+        software = container.lenient(.software)
+        version = container.lenient(.version)
+        limitation = container.lenient(.limitation)
+        retentionPolicy = container.lenientList(.retentionPolicy)
+        relayCountries = container.lenientList(.relayCountries)
+        languageTags = container.lenientList(.languageTags)
+        tags = container.lenientList(.tags)
+        postingPolicy = container.lenient(.postingPolicy)
+        paymentsUrl = container.lenient(.paymentsUrl)
+        fees = container.lenient(.fees)
+        icon = container.lenient(.icon)
+        banner = container.lenient(.banner)
+        privacyPolicy = container.lenient(.privacyPolicy)
+        termsOfService = container.lenient(.termsOfService)
+    }
+    
+    /// The number of a NIP, as a number or as text holding one.
+    private struct NIPNumber: Decodable {
+        let value: Int
+        
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let number = try? container.decode(Int.self) {
+                value = number
+            } else if let number = Int(try container.decode(String.self)) {
+                value = number
+            } else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Not the number of a NIP")
+            }
+        }
     }
     
     public init(
@@ -84,7 +140,10 @@ public struct RelayInformation: Codable, Sendable {
         postingPolicy: String? = nil,
         paymentsUrl: String? = nil,
         fees: RelayFees? = nil,
-        icon: String? = nil
+        icon: String? = nil,
+        banner: String? = nil,
+        privacyPolicy: String? = nil,
+        termsOfService: String? = nil
     ) {
         self.name = name
         self.description = description
@@ -102,6 +161,9 @@ public struct RelayInformation: Codable, Sendable {
         self.paymentsUrl = paymentsUrl
         self.fees = fees
         self.icon = icon
+        self.banner = banner
+        self.privacyPolicy = privacyPolicy
+        self.termsOfService = termsOfService
     }
 }
 
@@ -146,6 +208,9 @@ public struct RelayLimitation: Codable, Sendable {
     /// Maximum timestamp for events
     public let createdAtUpperLimit: Int?
     
+    /// How many events the relay returns for a filter that sets no `limit`
+    public let defaultLimit: Int?
+    
     private enum CodingKeys: String, CodingKey {
         case maxMessageLength = "max_message_length"
         case maxSubscriptions = "max_subscriptions"
@@ -160,6 +225,25 @@ public struct RelayLimitation: Codable, Sendable {
         case restrictedWrites = "restricted_writes"
         case createdAtLowerLimit = "created_at_lower_limit"
         case createdAtUpperLimit = "created_at_upper_limit"
+        case defaultLimit = "default_limit"
+    }
+    
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        maxMessageLength = container.lenientInteger(.maxMessageLength)
+        maxSubscriptions = container.lenientInteger(.maxSubscriptions)
+        maxFilters = container.lenientInteger(.maxFilters)
+        maxLimit = container.lenientInteger(.maxLimit)
+        maxSubidLength = container.lenientInteger(.maxSubidLength)
+        maxEventTags = container.lenientInteger(.maxEventTags)
+        maxContentLength = container.lenientInteger(.maxContentLength)
+        minPowDifficulty = container.lenientInteger(.minPowDifficulty)
+        authRequired = container.lenient(.authRequired)
+        paymentRequired = container.lenient(.paymentRequired)
+        restrictedWrites = container.lenient(.restrictedWrites)
+        createdAtLowerLimit = container.lenientInteger(.createdAtLowerLimit)
+        createdAtUpperLimit = container.lenientInteger(.createdAtUpperLimit)
+        defaultLimit = container.lenientInteger(.defaultLimit)
     }
     
     public init(
@@ -175,7 +259,8 @@ public struct RelayLimitation: Codable, Sendable {
         paymentRequired: Bool? = nil,
         restrictedWrites: Bool? = nil,
         createdAtLowerLimit: Int? = nil,
-        createdAtUpperLimit: Int? = nil
+        createdAtUpperLimit: Int? = nil,
+        defaultLimit: Int? = nil
     ) {
         self.maxMessageLength = maxMessageLength
         self.maxSubscriptions = maxSubscriptions
@@ -190,6 +275,7 @@ public struct RelayLimitation: Codable, Sendable {
         self.restrictedWrites = restrictedWrites
         self.createdAtLowerLimit = createdAtLowerLimit
         self.createdAtUpperLimit = createdAtUpperLimit
+        self.defaultLimit = defaultLimit
     }
 }
 
@@ -309,6 +395,17 @@ public struct RelayFees: Codable, Sendable {
         self.subscription = subscription
         self.publication = publication
     }
+    
+    private enum CodingKeys: String, CodingKey {
+        case admission, subscription, publication
+    }
+    
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        admission = container.lenientList(.admission)
+        subscription = container.lenientList(.subscription)
+        publication = container.lenientList(.publication)
+    }
 }
 
 /// Individual fee structure
@@ -330,6 +427,22 @@ public struct RelayFee: Codable, Sendable {
         self.unit = unit
         self.period = period
         self.kinds = kinds
+    }
+    
+    private enum CodingKeys: String, CodingKey {
+        case amount, unit, period, kinds
+    }
+    
+    /// A fee has an amount and a unit; without either it says nothing and is no fee.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let amount = container.lenientInteger(.amount) else {
+            throw DecodingError.dataCorruptedError(forKey: .amount, in: container, debugDescription: "A fee without an amount")
+        }
+        self.amount = amount
+        unit = try container.decode(String.self, forKey: .unit)
+        period = container.lenientInteger(.period)
+        kinds = container.lenientList(.kinds)
     }
 }
 

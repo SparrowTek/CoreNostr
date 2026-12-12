@@ -211,6 +211,42 @@ public enum NIP51 {
             ? try await signer.nip04Decrypt(content, from: owner)
             : try await signer.nip44Decrypt(content, from: owner)
         
+        return try privateItems(inJSON: json)
+    }
+    
+    /// Encrypts private items for the content of a list event, with NIP-44 and a local key.
+    ///
+    /// - Parameters:
+    ///   - tags: The private items, as tags (`["p", <pubkey>]`, `["word", "…"]`, …)
+    ///   - keyPair: The key pair of the list's owner
+    /// - Returns: The content of the list event; the empty string when there are no items
+    public static func encryptPrivateItems(_ tags: [[String]], keyPair: KeyPair) throws -> String {
+        guard !tags.isEmpty else { return "" }
+        let json = String(decoding: try JSONEncoder().encode(tags), as: UTF8.self)
+        return try NIP44.encrypt(plaintext: json, senderPrivateKey: keyPair.privateKey, recipientPublicKey: keyPair.publicKey)
+    }
+    
+    /// Decrypts the private items in a list event's content with a local key.
+    ///
+    /// Lists written before NIP-44 are NIP-04 ciphertexts, recognisable by their `?iv=`
+    /// part; both are read.
+    ///
+    /// - Parameters:
+    ///   - content: The list event's content
+    ///   - keyPair: The key pair of the list's owner
+    /// - Returns: The private items as tags; empty for an empty content
+    /// - Throws: ``NostrError/serializationError(type:reason:)`` if the decrypted text is not a list of tags
+    public static func decryptPrivateItems(from content: String, keyPair: KeyPair) throws -> [[String]] {
+        guard !content.isEmpty else { return [] }
+        
+        let json = content.contains("?iv=")
+            ? try NostrCrypto.decryptMessage(content, with: try keyPair.getSharedSecret(with: keyPair.publicKey))
+            : try NIP44.decrypt(payload: content, recipientPrivateKey: keyPair.privateKey, senderPublicKey: keyPair.publicKey)
+        
+        return try privateItems(inJSON: json)
+    }
+    
+    private static func privateItems(inJSON json: String) throws -> [[String]] {
         guard let tags = try? JSONDecoder().decode([[String]].self, from: Data(json.utf8)) else {
             throw NostrError.serializationError(type: "list items", reason: "The decrypted content is not a list of tags")
         }

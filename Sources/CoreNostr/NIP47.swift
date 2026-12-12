@@ -20,6 +20,9 @@ public enum NWCMethod: String, CaseIterable, Codable, Sendable {
     case listTransactions = "list_transactions"
     case getBalance = "get_balance"
     case getInfo = "get_info"
+    /// What the connection may still spend. An extension to NIP-47 that
+    /// wallets with spending budgets implement.
+    case getBudget = "get_budget"
 }
 
 // MARK: - Error Codes
@@ -208,7 +211,7 @@ public enum NWCTransactionState: Codable, Sendable, Hashable {
 // MARK: - Request/Response Models
 
 /// Base request structure for NWC
-public struct NWCRequest: Codable {
+public struct NWCRequest: Codable, Sendable {
     public let method: NWCMethod
     public let params: [String: AnyCodable]?
     
@@ -219,7 +222,7 @@ public struct NWCRequest: Codable {
 }
 
 /// Base response structure for NWC
-public struct NWCResponse: Codable {
+public struct NWCResponse: Codable, Sendable {
     public let resultType: String
     public let error: NWCError?
     public let result: [String: AnyCodable]?
@@ -230,6 +233,20 @@ public struct NWCResponse: Codable {
         self.result = result
     }
     
+    /// Decodes a response, reading one that does not say what it is a
+    /// response to as having an empty ``resultType``.
+    ///
+    /// A response is tied to its request by the event it answers, not by
+    /// this label, and wallets do leave the label out — of refusals above
+    /// all. Were that a decoding failure, the refusal would be discarded as
+    /// unreadable and whoever asked would wait for a timeout instead.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.resultType = try container.decodeIfPresent(String.self, forKey: .resultType) ?? ""
+        self.error = try container.decodeIfPresent(NWCError.self, forKey: .error)
+        self.result = try container.decodeIfPresent([String: AnyCodable].self, forKey: .result)
+    }
+    
     private enum CodingKeys: String, CodingKey {
         case resultType = "result_type"
         case error
@@ -238,7 +255,7 @@ public struct NWCResponse: Codable {
 }
 
 /// Notification structure
-public struct NWCNotification: Codable {
+public struct NWCNotification: Codable, Sendable {
     public let notificationType: NWCNotificationType
     public let notification: [String: AnyCodable]
     
@@ -256,7 +273,7 @@ public struct NWCNotification: Codable {
 // MARK: - Transaction Model
 
 /// Transaction/Invoice structure
-public struct NWCTransaction: Codable {
+public struct NWCTransaction: Codable, Sendable, Hashable {
     public let type: NWCTransactionType
     public let state: NWCTransactionState?
     public let invoice: String?
@@ -618,7 +635,7 @@ public extension NostrEvent {
         
         // Add expiration if specified
         if let expiration = expiration {
-            tags.append(["expiration", String(Int(expiration.timeIntervalSince1970))])
+            tags.append(["expiration", String(expiration.unixSeconds)])
         }
         
         let event = NostrEvent(
@@ -784,34 +801,110 @@ public extension NostrEvent {
 
 // MARK: - AnyCodable Helper
 
-/// Type-erased Codable wrapper for flexible JSON handling
-public struct AnyCodable: Codable {
-    public let value: Any
-    
-    public init(_ value: Any) {
-        self.value = value
+/// A JSON value of any shape, for payloads whose fields vary by method.
+///
+/// What goes in is kept as a value — a number, a string, a boolean, null, or
+/// an array or object of those — so it can be handed between tasks freely.
+/// ``value`` gives it back as the plain Swift value it was: an `Int64` stays
+/// an `Int64`, arrays come back as `[Any]`, objects as `[String: Any]`.
+public struct AnyCodable: Codable, Sendable, Hashable {
+    /// The value as it is kept. Numbers keep the type they came with, so
+    /// that `value as? Int64` finds what `AnyCodable(Int64(1))` put in.
+    private indirect enum Storage: Sendable, Hashable {
+        case null
+        case bool(Bool)
+        case int(Int)
+        case int64(Int64)
+        case uint(UInt)
+        case uint64(UInt64)
+        case double(Double)
+        case string(String)
+        case array([Storage])
+        case object([String: Storage])
+        /// Something JSON has no form for. It is kept only so that encoding
+        /// it fails, as it always has, rather than writing something else.
+        case unsupported(description: String)
+
+        init(_ value: Any) {
+            switch value {
+            case let wrapped as AnyCodable:
+                self = wrapped.storage
+            case is NSNull:
+                self = .null
+            case let bool as Bool:
+                self = .bool(bool)
+            case let int as Int:
+                self = .int(int)
+            case let int64 as Int64:
+                self = .int64(int64)
+            case let uint as UInt:
+                self = .uint(uint)
+            case let uint64 as UInt64:
+                self = .uint64(uint64)
+            case let double as Double:
+                self = .double(double)
+            case let string as String:
+                self = .string(string)
+            case let array as [Any]:
+                self = .array(array.map(Storage.init))
+            case let dictionary as [String: Any]:
+                self = .object(dictionary.mapValues(Storage.init))
+            default:
+                self = .unsupported(description: String(describing: type(of: value)))
+            }
+        }
+
+        var value: Any {
+            switch self {
+            case .null: NSNull()
+            case .bool(let bool): bool
+            case .int(let int): int
+            case .int64(let int64): int64
+            case .uint(let uint): uint
+            case .uint64(let uint64): uint64
+            case .double(let double): double
+            case .string(let string): string
+            case .array(let array): array.map(\.value)
+            case .object(let object): object.mapValues(\.value)
+            case .unsupported(let description): description
+            }
+        }
     }
-    
+
+    private let storage: Storage
+
+    /// The plain Swift value: `NSNull`, `Bool`, an integer or `Double`,
+    /// `String`, `[Any]` or `[String: Any]`.
+    public var value: Any {
+        storage.value
+    }
+
+    /// Wraps a JSON value. Arrays and dictionaries may hold plain values or
+    /// other `AnyCodable`s; a wrapper inside a wrapper is one value, not two.
+    public init(_ value: Any) {
+        self.storage = Storage(value)
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        
+
         if container.decodeNil() {
-            self.value = NSNull()
+            self.storage = .null
         } else if let bool = try? container.decode(Bool.self) {
-            self.value = bool
+            self.storage = .bool(bool)
         } else if let int = try? container.decode(Int.self) {
-            self.value = int
+            self.storage = .int(int)
         } else if let uint64 = try? container.decode(UInt64.self) {
             // Values above Int64.max (e.g. large TLV types) don't fit in Int
-            self.value = uint64
+            self.storage = .uint64(uint64)
         } else if let double = try? container.decode(Double.self) {
-            self.value = double
+            self.storage = .double(double)
         } else if let string = try? container.decode(String.self) {
-            self.value = string
+            self.storage = .string(string)
         } else if let array = try? container.decode([AnyCodable].self) {
-            self.value = array.map { $0.value }
+            self.storage = .array(array.map(\.storage))
         } else if let dictionary = try? container.decode([String: AnyCodable].self) {
-            self.value = dictionary.mapValues { $0.value }
+            self.storage = .object(dictionary.mapValues(\.storage))
         } else {
             throw DecodingError.dataCorruptedError(
                 in: container,
@@ -819,47 +912,111 @@ public struct AnyCodable: Codable {
             )
         }
     }
-    
+
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
-        
-        switch value {
-        case is NSNull:
+
+        switch storage {
+        case .null:
             try container.encodeNil()
-        case let bool as Bool:
+        case .bool(let bool):
             try container.encode(bool)
-        case let int as Int:
+        case .int(let int):
             try container.encode(int)
-        case let int64 as Int64:
+        case .int64(let int64):
             try container.encode(int64)
-        case let uint as UInt:
+        case .uint(let uint):
             try container.encode(uint)
-        case let uint64 as UInt64:
+        case .uint64(let uint64):
             try container.encode(uint64)
-        case let double as Double:
+        case .double(let double):
             try container.encode(double)
-        case let string as String:
+        case .string(let string):
             try container.encode(string)
-        case let nested as AnyCodable:
-            // Unwrap nested wrappers instead of double-wrapping them below
-            try container.encode(nested)
-        case let array as [AnyCodable]:
-            try container.encode(array)
-        case let dictionary as [String: AnyCodable]:
-            try container.encode(dictionary)
-        case let array as [Any]:
-            try container.encode(array.map { AnyCodable($0) })
-        case let dictionary as [String: Any]:
-            try container.encode(dictionary.mapValues { AnyCodable($0) })
-        default:
+        case .array(let array):
+            try container.encode(array.map(AnyCodable.init(storage:)))
+        case .object(let object):
+            try container.encode(object.mapValues(AnyCodable.init(storage:)))
+        case .unsupported(let description):
             throw EncodingError.invalidValue(
-                value,
+                description,
                 EncodingError.Context(
                     codingPath: container.codingPath,
-                    debugDescription: "AnyCodable value cannot be encoded"
+                    debugDescription: "AnyCodable value of type \(description) cannot be encoded"
                 )
             )
         }
+    }
+
+    private init(storage: Storage) {
+        self.storage = storage
+    }
+}
+
+// MARK: - Budget
+
+/// What a wallet connection may still spend: a wallet's answer to
+/// `get_budget`.
+public struct NWCBudget: Sendable, Hashable {
+    /// How often a budget starts over.
+    public enum RenewalPeriod: Sendable, Hashable {
+        case daily
+        case weekly
+        case monthly
+        case yearly
+        /// The budget is for the life of the connection.
+        case never
+        /// A period this version does not know, as the wallet wrote it.
+        case unknown(String)
+
+        public init(rawValue: String) {
+            switch rawValue {
+            case "daily": self = .daily
+            case "weekly": self = .weekly
+            case "monthly": self = .monthly
+            case "yearly": self = .yearly
+            case "never": self = .never
+            default: self = .unknown(rawValue)
+            }
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .daily: "daily"
+            case .weekly: "weekly"
+            case .monthly: "monthly"
+            case .yearly: "yearly"
+            case .never: "never"
+            case .unknown(let value): value
+            }
+        }
+    }
+
+    /// Millisatoshis spent in the current period.
+    public let used: Int64
+
+    /// Millisatoshis the connection may spend in a period.
+    public let total: Int64
+
+    /// When the period ends and ``used`` starts over, if it does.
+    public let renewsAt: Date?
+
+    /// How long a period is.
+    public let renewalPeriod: RenewalPeriod
+
+    /// Millisatoshis left in the current period, never less than zero.
+    public var remaining: Int64 {
+        // Both numbers are the wallet's. Taking off no more than there is
+        // keeps the subtraction from overflowing whatever it sent.
+        guard total > 0 else { return 0 }
+        return total - min(max(used, 0), total)
+    }
+
+    public init(used: Int64, total: Int64, renewsAt: Date? = nil, renewalPeriod: RenewalPeriod = .never) {
+        self.used = used
+        self.total = total
+        self.renewsAt = renewsAt
+        self.renewalPeriod = renewalPeriod
     }
 }
 

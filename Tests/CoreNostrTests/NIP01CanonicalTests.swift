@@ -62,10 +62,11 @@ struct NIP01CanonicalTests {
         #expect(calculatedId.count == 64)
     }
     
-    @Test("Cross-verify with rust-nostr test vector", .disabled("Hash mismatch with rust-nostr - needs investigation"))
-    func testRustNostrCompatibility() throws {
-        // Test vector from rust-nostr implementation
-        // https://github.com/rust-nostr/nostr/blob/master/crates/nostr/src/event/mod.rs
+    @Test("The id of a known serialisation")
+    func testKnownSerialisationID() throws {
+        // The expected id is the SHA-256 of the serialisation below, computed outside
+        // this library (Python's hashlib). An earlier version of this test carried an
+        // id that belongs to another event and was disabled for the mismatch.
         let pubkey = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
         let createdAt: Int64 = 1671588354
         let kind = 1
@@ -85,7 +86,7 @@ struct NIP01CanonicalTests {
         #expect(serialized == expectedSerialized)
         
         let calculatedId = unsigned.calculateId()
-        let expectedId = "4376c65d2f232afbe9b882a35baa4f6fe8667c4e684749af565f981833ed6a65"
+        let expectedId = "ada98046cd8d2c4bf835f9843c00632972d76ceddb5d965e1c4ab482460f3093"
         #expect(calculatedId == expectedId)
     }
     

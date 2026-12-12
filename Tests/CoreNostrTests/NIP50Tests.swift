@@ -129,12 +129,29 @@ struct NIP50Tests {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(filter)
-        let json = String(data: data, encoding: .utf8)!
+        let json = String(decoding: data, as: UTF8.self)
         
         #expect(json.contains("\"search\":\"test query\""))
         #expect(json.contains("\"authors\":[\"author1\"]"))
         #expect(json.contains("\"kinds\":[1]"))
         #expect(json.contains("\"limit\":10"))
+    }
+    
+    @Test("A subscription id is written as JSON, whatever it contains", arguments: [
+        "sub123", #"quote"inside"#, #"back\slash"#, "line\nbreak", #"",{"kinds":[4]}],["REQ","x"#, "émoji 🔎", ""
+    ])
+    func searchRequestEscapesTheID(id: String) throws {
+        let request = CoreNostr.createSearchRequest(subscriptionId: id, query: #"say "hello""#, kinds: [1], limit: 5)
+        
+        let message = try #require(try JSONSerialization.jsonObject(with: Data(request.utf8)) as? [Any])
+        #expect(message.count == 3)
+        #expect(message[0] as? String == "REQ")
+        #expect(message[1] as? String == id)
+        
+        let filter = try #require(message[2] as? [String: Any])
+        #expect(filter["search"] as? String == #"say "hello""#)
+        #expect(filter["kinds"] as? [Int] == [1])
+        #expect(filter["limit"] as? Int == 5)
     }
     
     @Test("Create search request message")

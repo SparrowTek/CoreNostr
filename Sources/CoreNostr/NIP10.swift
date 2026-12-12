@@ -328,15 +328,14 @@ public extension NostrEvent {
 public extension Filter {
     
     /// Create a filter for replies to a specific event
-    /// - Parameters:
-    ///   - eventId: The event ID to find replies for
-    ///   - includeRoot: Whether to include root thread events
-    /// - Returns: A filter for reply events
-    static func replies(to eventId: String, includeRoot: Bool = false) -> Filter {
-        return Filter(
-            kinds: [EventKind.textNote.rawValue],
-            e: [eventId]
-        )
+    ///
+    /// `includeRoot` never had an effect, and cannot have one: the conditions of a
+    /// filter all hold at once, so no single filter asks for an event and for the
+    /// events that name it. Ask for the event itself with a second filter,
+    /// `Filter(ids: [eventId])`.
+    @available(*, deprecated, message: "includeRoot has no effect: use replies(to:since:limit:), and ask for the event itself with a second filter, Filter(ids:).")
+    static func replies(to eventId: String, includeRoot: Bool) -> Filter {
+        replies(to: eventId)
     }
     
     /// Create a filter for an entire thread

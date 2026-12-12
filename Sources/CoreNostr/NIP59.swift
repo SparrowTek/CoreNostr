@@ -97,6 +97,7 @@ public enum NIP59 {
     /// - Parameters:
     ///   - seal: The sealed event to wrap
     ///   - recipientPublicKey: The recipient's public key
+    ///   - relayUrl: A relay to name in the recipient's `p` tag
     ///   - expirationTime: Optional expiration timestamp for disappearing messages
     ///   - wrappingKeyPair: The one-time key the gift wrap is signed and
     ///     encrypted with. A new one is generated if none is given; pass one
@@ -389,12 +390,19 @@ public enum NIP59 {
         )
     }
     
+    /// How far into the past the timestamp of a seal or a gift wrap may be moved, in
+    /// seconds: two days (NIP-59).
+    ///
+    /// Whoever asks a relay for gift wraps "since" some moment has to ask this much
+    /// earlier, or misses messages written after it.
+    public static let timestampWindow: TimeInterval = 2 * 24 * 60 * 60
+    
     /// Generate a randomized timestamp up to 2 days in the past.
     /// Delegates to the shared `CoreNostr.randomizedPastTimestamp(window:)`
     /// helper so other privacy-oriented NIPs (NIP-17 DMs, future NIPs) can
     /// share the same backdating policy.
     private static func randomizedTimestamp() -> Date {
-        CoreNostr.randomizedPastTimestamp(window: 2 * 24 * 60 * 60)
+        CoreNostr.randomizedPastTimestamp(window: timestampWindow)
     }
     
     /// Generate a random key pair for gift wrapping

@@ -12,6 +12,12 @@ import Foundation
 ///
 /// Defines lists that can contain references to anything,
 /// and these references can be public or private.
+///
+/// The types here are for **reading** a list and for writing one from scratch. To change
+/// a list that already exists — add one mute, remove one bookmark — use
+/// ``ReplaceableEventEditor``, which edits the event's tags and keeps every tag and every
+/// entry of a tag it was not asked to change. A list read into ``ListItem``s and written
+/// back keeps what these types can hold, which is not everything a tag can carry.
 
 // MARK: - List Item Types
 
@@ -26,8 +32,11 @@ public enum ListItem: Sendable, Equatable {
     /// A hashtag reference
     case hashtag(String)
     
-    /// A relay reference
-    case relay(String)
+    /// A relay reference.
+    ///
+    /// In a relay list (kind 10002) the marker says what the relay is used for — `read`
+    /// or `write`; without one it is used for both.
+    case relay(String, marker: String? = nil)
     
     /// A community reference (a tag identifier)
     case community(String, relay: String? = nil)
@@ -67,8 +76,8 @@ public enum ListItem: Sendable, Equatable {
         case .hashtag(let hashtag):
             return ["t", hashtag]
             
-        case .relay(let url):
-            return ["r", url]
+        case .relay(let url, let marker):
+            return marker.map { ["r", url, $0] } ?? ["r", url]
             
         case .community(let identifier, let relay):
             var tag = ["a", identifier]
@@ -98,7 +107,7 @@ public enum ListItem: Sendable, Equatable {
     ///
     /// The same as ``toTag()`` except for relays in the kinds NIP-51 gives a `relay` tag.
     public func toTag(inListOfKind kind: Int) -> [String] {
-        if case .relay(let url) = self, Self.kindsListingRelaysInRelayTags.contains(kind) {
+        if case .relay(let url, _) = self, Self.kindsListingRelaysInRelayTags.contains(kind) {
             return ["relay", url]
         }
         return toTag()
@@ -120,9 +129,13 @@ public enum ListItem: Sendable, Equatable {
         case "t":
             self = .hashtag(tag[1])
             
-        case "relay", "r":
-            // `r` is what older versions of this package wrote.
+        case "relay":
             self = .relay(tag[1])
+            
+        case "r":
+            // A relay list's third entry says what the relay is used for. Elsewhere `r`
+            // is what older versions of this package wrote for a relay.
+            self = .relay(tag[1], marker: tag.count > 2 && !tag[2].isEmpty ? tag[2] : nil)
             
         case "a":
             let relay = tag.count > 2 ? tag[2] : nil
@@ -166,6 +179,14 @@ public struct StandardList: Sendable {
         self.encryptedContent = encryptedContent
         self.metadata = metadata
     }
+    
+    /// The private items of the list, decrypted with its owner's key.
+    ///
+    /// - Parameter keyPair: The key pair of the list's author
+    /// - Returns: The private items; none if the list has no private part
+    public func privateItems(keyPair: KeyPair) throws -> [ListItem] {
+        try NIP51.decryptPrivateItems(from: encryptedContent ?? "", keyPair: keyPair).compactMap(ListItem.init(fromTag:))
+    }
 }
 
 /// A parameterized replaceable list that can have multiple instances
@@ -208,6 +229,14 @@ public struct ParameterizedList: Sendable {
         self.publicItems = publicItems
         self.encryptedContent = encryptedContent
         self.metadata = metadata
+    }
+    
+    /// The private items of the list, decrypted with its owner's key.
+    ///
+    /// - Parameter keyPair: The key pair of the list's author
+    /// - Returns: The private items; none if the list has no private part
+    public func privateItems(keyPair: KeyPair) throws -> [ListItem] {
+        try NIP51.decryptPrivateItems(from: encryptedContent ?? "", keyPair: keyPair).compactMap(ListItem.init(fromTag:))
     }
 }
 
@@ -269,8 +298,9 @@ public extension CoreNostr {
     }
     
     /// Encrypt items for a private list using NIP-04
-    /// - Warning: NIP-04 is deprecated. Consider using NIP-44 for new implementations.
-    @available(*, deprecated, message: "NIP-04 is deprecated. Consider using NIP-44 for new implementations.")
+    /// - Warning: NIP-04 is deprecated. NIP-51 has private items encrypted with NIP-44:
+    ///   use ``NIP51/encryptPrivateItems(_:keyPair:)``.
+    @available(*, deprecated, message: "NIP-51 encrypts private items with NIP-44: use NIP51.encryptPrivateItems(_:keyPair:).")
     static func encryptListItems(
         _ items: [ListItem],
         recipientPublicKey: PublicKey,
@@ -287,8 +317,9 @@ public extension CoreNostr {
     }
     
     /// Decrypt items from a private list using NIP-04
-    /// - Warning: NIP-04 is deprecated. Consider using NIP-44 for new implementations.
-    @available(*, deprecated, message: "NIP-04 is deprecated. Consider using NIP-44 for new implementations.")
+    /// - Warning: NIP-04 is deprecated. ``NIP51/decryptPrivateItems(from:keyPair:)`` reads
+    ///   both the NIP-44 form and this older one.
+    @available(*, deprecated, message: "Use NIP51.decryptPrivateItems(from:keyPair:), which reads NIP-44 and NIP-04.")
     static func decryptListItems(
         encryptedContent: String,
         senderPublicKey: PublicKey,
@@ -323,12 +354,11 @@ public extension NostrEvent {
         
         guard standardListKinds.contains(eventKind) else { return nil }
         
+        // Every tag is either an item or metadata, never both: a list written back from
+        // what was read here has each tag once. A tag is an item as soon as it has a
+        // value; what has none cannot be one.
         let items = tags.compactMap { ListItem(fromTag: $0) }
-        let metadata = tags.filter { tag in
-            guard let first = tag.first else { return false }
-            // Filter out known list item tags
-            return !["p", "e", "t", "r", "a", "emoji"].contains(first)
-        }
+        let metadata = tags.filter { $0.count < 2 }
         
         return StandardList(
             kind: eventKind,
@@ -363,18 +393,20 @@ public extension NostrEvent {
         // Find description tag
         let description = tags.first(where: { $0.count >= 2 && $0[0] == "description" })?[1]
         
-        // Parse items
+        // Every tag is the identifier, the title, the description, an item, or metadata —
+        // one of them, so that a set written back from what was read here has each tag
+        // once. A set's picture is metadata (NIP-51 gives a set a title, an image and a
+        // description); so is a tag without a value, which cannot be an item.
+        let fields: Set<String> = ["d", "title", "description"]
+        let isMetadata: ([String]) -> Bool = { $0.count < 2 || $0[0] == "image" }
+        
         let items = tags.compactMap { tag -> ListItem? in
-            guard let first = tag.first else { return nil }
-            // Skip metadata tags
-            if ["d", "title", "description"].contains(first) { return nil }
+            guard let name = tag.first, !fields.contains(name), !isMetadata(tag) else { return nil }
             return ListItem(fromTag: tag)
         }
-        
         let metadata = tags.filter { tag in
-            guard let first = tag.first else { return false }
-            // Filter out known tags
-            return !["p", "e", "t", "r", "a", "emoji", "d", "title", "description"].contains(first)
+            guard let name = tag.first else { return true }
+            return !fields.contains(name) && isMetadata(tag)
         }
         
         return ParameterizedList(
@@ -413,16 +445,10 @@ public extension CoreNostr {
             publicItems = pubkeyItems + eventItems + hashtagItems
         }
         
-        var encryptedContent: String?
-        if !privateItems.isEmpty {
-            // Using deprecated NIP-04 encryption for backward compatibility
-            // TODO: Migrate to NIP-44 when widely supported  
-            encryptedContent = try Self.encryptListItems(
-                privateItems,
-                recipientPublicKey: keyPair.publicKey,
-                senderKeyPair: keyPair
-            )
-        }
+        // NIP-51: the private part is encrypted to the author's own key with NIP-44.
+        let encryptedContent = privateItems.isEmpty
+            ? nil
+            : try NIP51.encryptPrivateItems(privateItems.map { $0.toTag(inListOfKind: EventKind.muteList.rawValue) }, keyPair: keyPair)
         
         let list = StandardList(
             kind: .muteList,
@@ -454,16 +480,10 @@ public extension CoreNostr {
             publicItems = eventItems + hashtagItems + relayItems
         }
         
-        var encryptedContent: String?
-        if !privateItems.isEmpty {
-            // Using deprecated NIP-04 encryption for backward compatibility
-            // TODO: Migrate to NIP-44 when widely supported  
-            encryptedContent = try Self.encryptListItems(
-                privateItems,
-                recipientPublicKey: keyPair.publicKey,
-                senderKeyPair: keyPair
-            )
-        }
+        // NIP-51: the private part is encrypted to the author's own key with NIP-44.
+        let encryptedContent = privateItems.isEmpty
+            ? nil
+            : try NIP51.encryptPrivateItems(privateItems.map { $0.toTag(inListOfKind: EventKind.bookmarks.rawValue) }, keyPair: keyPair)
         
         let list = StandardList(
             kind: .bookmarks,

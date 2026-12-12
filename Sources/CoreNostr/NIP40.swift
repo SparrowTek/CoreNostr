@@ -20,7 +20,7 @@ import Foundation
 /// let event = NostrEvent(
 ///     pubkey: keyPair.publicKey,
 ///     kind: 1,
-///     tags: NIP40.expirationTag(after: .hours(24)),
+///     tags: [NIP40.expirationTag(after: .hours(24))],
 ///     content: "This message will expire in 24 hours"
 /// )
 /// 
@@ -35,7 +35,7 @@ public enum NIP40 {
     public static let tagName = "expiration"
     
     /// Time interval options for creating expiration timestamps
-    public enum ExpirationInterval {
+    public enum ExpirationInterval: Sendable, Equatable {
         case seconds(Int)
         case minutes(Int)
         case hours(Int)
@@ -45,16 +45,16 @@ public enum NIP40 {
         /// Converts the interval to seconds
         public var timeInterval: TimeInterval {
             switch self {
-            case .seconds(let s):
-                return TimeInterval(s)
-            case .minutes(let m):
-                return TimeInterval(m * 60)
-            case .hours(let h):
-                return TimeInterval(h * 3600)
-            case .days(let d):
-                return TimeInterval(d * 86400)
-            case .custom(let t):
-                return t
+            case .seconds(let seconds):
+                return TimeInterval(seconds)
+            case .minutes(let minutes):
+                return TimeInterval(minutes) * 60
+            case .hours(let hours):
+                return TimeInterval(hours) * 3600
+            case .days(let days):
+                return TimeInterval(days) * 86400
+            case .custom(let interval):
+                return interval
             }
         }
     }
@@ -72,7 +72,7 @@ public enum NIP40 {
     /// - Parameter date: The date when the event expires
     /// - Returns: A tag array ready to be added to an event
     public static func expirationTag(at date: Date) -> [String] {
-        return expirationTag(at: Int64(date.timeIntervalSince1970))
+        return expirationTag(at: date.unixSeconds)
     }
     
     /// Creates an expiration tag for a time interval from now.
@@ -188,8 +188,12 @@ extension NostrEvent {
     
     /// Adds an expiration timestamp to this event.
     ///
+    /// The result is unsigned, whatever this event was: an id and a signature cover
+    /// an event's tags, so those of the event without the expiration are not those of
+    /// the event with it. Sign the result.
+    ///
     /// - Parameter interval: The time interval after which the event expires
-    /// - Returns: A new event with the expiration tag added
+    /// - Returns: A new, unsigned event with the expiration tag added
     public func withExpiration(after interval: NIP40.ExpirationInterval) -> NostrEvent {
         var newTags = self.tags
         
@@ -200,13 +204,13 @@ extension NostrEvent {
         newTags.append(NIP40.expirationTag(after: interval))
         
         return NostrEvent(
-            unvalidatedId: self.id,
+            unvalidatedId: "",
             pubkey: self.pubkey,
             createdAt: self.createdAt,
             kind: self.kind,
             tags: newTags,
             content: self.content,
-            sig: self.sig
+            sig: ""
         )
     }
 }
@@ -214,22 +218,21 @@ extension NostrEvent {
 // MARK: - Filter Extension
 
 extension Filter {
-    /// Creates a filter that excludes expired events.
+    /// Returns `base` as it is: a filter has no way to leave out expired events.
     ///
-    /// Note: This relies on relays respecting NIP-40 and not sending expired events.
-    /// Clients should still check expiration client-side.
+    /// Whether an expired event is still sent is the relay's business (NIP-40: relays
+    /// SHOULD NOT send them, and many do). What must not be shown is dropped after it
+    /// arrives, with ``NIP40/filterExpired(_:)`` or ``NostrEvent/isExpired``.
     ///
     /// - Parameters:
-    ///   - base: The base filter to modify
-    ///   - buffer: Optional buffer time to exclude events expiring soon
-    /// - Returns: A filter for non-expired events
+    ///   - base: The filter
+    ///   - buffer: Not used
+    /// - Returns: `base`, unchanged
+    @available(*, deprecated, message: "A filter cannot leave out expired events. Drop them after they arrive, with NIP40.filterExpired(_:).")
     public static func excludingExpired(
         base: Filter,
         buffer: NIP40.ExpirationInterval? = nil
     ) -> Filter {
-        // Since filters can't directly exclude expired events,
-        // we can only rely on relay behavior. This is a convenience
-        // method that documents the intent.
-        return base
+        base
     }
 }

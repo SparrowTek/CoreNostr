@@ -43,7 +43,7 @@ struct NIP11Tests {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let jsonData = try encoder.encode(relayInfo)
-        let jsonString = String(data: jsonData, encoding: .utf8)!
+        let jsonString = String(decoding: jsonData, as: UTF8.self)
         
         // Verify JSON structure
         #expect(jsonString.contains("\"name\":\"Test Relay\""))
@@ -420,28 +420,210 @@ struct NIP11Tests {
         #expect(paidRelay.fees?.admission?.first?.unit == "sats")
     }
     
-    @Test("Malformed JSON handling")
-    func testMalformedJSONHandling() throws {
-        // Test with various malformed JSON inputs
-        let malformedCases = [
-            // Invalid JSON syntax
-            "{name: \"Invalid\"}",
-            // Incomplete JSON
-            "{\"name\": \"Test\"",
-            // Wrong types
-            "{\"supported_nips\": \"not an array\"}",
-            "{\"limitation\": \"not an object\"}",
-            // Invalid numbers
-            "{\"limitation\": {\"max_message_length\": \"not a number\"}}",
-        ]
-        
-        let decoder = JSONDecoder()
-        
-        for malformed in malformedCases {
-            #expect(throws: Error.self) {
-                _ = try decoder.decode(RelayInformation.self, from: Data(malformed.utf8))
-            }
+    @Test("What is no JSON object is no relay information document", arguments: [
+        "{name: \"Invalid\"}",
+        "{\"name\": \"Test\"",
+        "[]",
+        "\"relay\"",
+        "null",
+        "",
+        "<html><body>502 Bad Gateway</body></html>"
+    ])
+    func testNotADocument(json: String) {
+        #expect(throws: (any Error).self) {
+            try JSONDecoder().decode(RelayInformation.self, from: Data(json.utf8))
         }
+    }
+
+    @Test("A member of another shape counts as missing, and the rest is still read")
+    func testMembersOfAnotherShape() throws {
+        let json = #"""
+        {
+          "name": "Odd Relay",
+          "description": 42,
+          "pubkey": null,
+          "contact": ["not", "text"],
+          "supported_nips": "not an array",
+          "software": {"name": "relay"},
+          "limitation": "not an object",
+          "retention": {"time": 3600},
+          "relay_countries": "US",
+          "tags": 7,
+          "fees": [],
+          "icon": false,
+          "version": "1.2.3"
+        }
+        """#
+
+        let info = try JSONDecoder().decode(RelayInformation.self, from: Data(json.utf8))
+
+        #expect(info.name == "Odd Relay")
+        #expect(info.version == "1.2.3")
+        #expect(info.description == nil)
+        #expect(info.pubkey == nil)
+        #expect(info.contact == nil)
+        #expect(info.supportedNips == nil)
+        #expect(info.software == nil)
+        #expect(info.limitation == nil)
+        #expect(info.retentionPolicy == nil)
+        #expect(info.relayCountries == nil)
+        #expect(info.tags == nil)
+        #expect(info.fees == nil)
+        #expect(info.icon == nil)
+        #expect(!info.requiresAuth)
+    }
+
+    @Test("An odd entry in a list is passed over")
+    func testListsWithOddEntries() throws {
+        let json = #"""
+        {
+          "supported_nips": [1, "11", "NIP-42", 50.5, null, 65, {"nip": 9}, [2]],
+          "relay_countries": ["US", 7, null, "CA"],
+          "language_tags": ["en", ["nested"], "en-419"],
+          "tags": [true, "sfw-only"],
+          "retention": [{"kinds": [0, 1], "time": 3600}, "forever", {"count": 10}],
+          "fees": {
+            "admission": [{"amount": 1000, "unit": "msats"}, {"unit": "msats"}, {"amount": "2000", "unit": "sats"}, "free"],
+            "subscription": "none",
+            "publication": [{"kinds": [4, "x"], "amount": 100, "unit": "msats", "period": "60"}]
+          }
+        }
+        """#
+
+        let info = try JSONDecoder().decode(RelayInformation.self, from: Data(json.utf8))
+
+        #expect(info.supportedNips == [1, 11, 65])
+        #expect(info.relayCountries == ["US", "CA"])
+        #expect(info.languageTags == ["en", "en-419"])
+        #expect(info.tags == ["sfw-only"])
+        #expect(info.retentionPolicy?.count == 2)
+        #expect(info.retentionPolicy?.first?.kinds == [0, 1])
+        #expect(info.retentionPolicy?.last?.count == 10)
+
+        let fees = try #require(info.fees)
+        #expect(fees.admission?.map(\.amount) == [1000, 2000])
+        #expect(fees.admission?.map(\.unit) == ["msats", "sats"])
+        #expect(fees.subscription == nil)
+        #expect(fees.publication?.first?.kinds == [4])
+        #expect(fees.publication?.first?.period == 60)
+        #expect(info.requiresPayment)
+    }
+
+    @Test("A limit written as text, or of another shape, does not cost the other limits")
+    func testLimitationsOfAnotherShape() throws {
+        let json = #"""
+        {"limitation": {
+          "max_message_length": "16384",
+          "max_subscriptions": 300.0,
+          "max_limit": "not a number",
+          "max_subid_length": 100.5,
+          "max_event_tags": null,
+          "min_pow_difficulty": 30,
+          "auth_required": "yes",
+          "payment_required": true,
+          "default_limit": 500
+        }}
+        """#
+
+        let limitation = try #require(try JSONDecoder().decode(RelayInformation.self, from: Data(json.utf8)).limitation)
+
+        #expect(limitation.maxMessageLength == 16384)
+        #expect(limitation.maxSubscriptions == 300)
+        #expect(limitation.maxLimit == nil)
+        #expect(limitation.maxSubidLength == nil)
+        #expect(limitation.maxEventTags == nil)
+        #expect(limitation.minPowDifficulty == 30)
+        #expect(limitation.authRequired == nil)
+        #expect(limitation.paymentRequired == true)
+        #expect(limitation.defaultLimit == 500)
+    }
+
+    @Test("NIP-11's own example document")
+    func testSpecExample() throws {
+        let json = #"""
+        {
+          "name": "JellyFish",
+          "description": "Stay Immortal!",
+          "banner": "https://image.nostr.build/7fdefea2dec1f1ec25b8ce69362566c13b2b7f13f1726c2e4584f05f64f62496.jpg",
+          "pubkey": "bf2bee5281149c7c350f5d12ae32f514c7864ff10805182f4178538c2c421007",
+          "contact": "hi@dezh.tech",
+          "software": "https://github.com/dezh-tech/immortal",
+          "supported_nips": [1, 9, 11, 13, 17, 40, 42, 59, 62, 70],
+          "version": "immortal - 0.0.9",
+          "relay_countries": ["*"],
+          "language_tags": ["*"],
+          "tags": [],
+          "posting_policy": "https://jellyfish.land/tos.txt",
+          "payments_url": "https://jellyfish.land/relay",
+          "icon": "https://image.nostr.build/2547e9ec4b23589e09bc7071e0806c3d4293f76284c58ff331a64bce978aaee8.jpg",
+          "retention": [],
+          "fees": {
+            "subscription": [
+              {"amount": 3000, "period": 2628003, "unit": "sats"},
+              {"amount": 8000, "period": 7884009, "unit": "sats"},
+              {"amount": 15000, "period": 15768018, "unit": "sats"},
+              {"amount": 28000, "period": 31536036, "unit": "sats"}
+            ]
+          },
+          "limitation": {
+            "auth_required": false,
+            "max_message_length": 70000,
+            "max_subid_length": 256,
+            "max_subscriptions": 350,
+            "min_pow_difficulty": 0,
+            "payment_required": true,
+            "restricted_writes": true,
+            "max_event_tags": 2000,
+            "max_content_length": 70000,
+            "created_at_lower_limit": 0,
+            "created_at_upper_limit": 2147483647,
+            "default_limit": 500,
+            "max_limit": 5000
+          },
+          "privacy_policy": "https://jellyfish.land/privacy.txt",
+          "terms_of_service": "https://jellyfish.land/tos.txt"
+        }
+        """#
+
+        let info = try JSONDecoder().decode(RelayInformation.self, from: Data(json.utf8))
+
+        #expect(info.name == "JellyFish")
+        #expect(info.banner == "https://image.nostr.build/7fdefea2dec1f1ec25b8ce69362566c13b2b7f13f1726c2e4584f05f64f62496.jpg")
+        #expect(info.privacyPolicy == "https://jellyfish.land/privacy.txt")
+        #expect(info.termsOfService == "https://jellyfish.land/tos.txt")
+        #expect(info.supportedNips == [1, 9, 11, 13, 17, 40, 42, 59, 62, 70])
+        #expect(info.retentionPolicy?.isEmpty == true)
+        #expect(info.fees?.subscription?.map(\.amount) == [3000, 8000, 15000, 28000])
+        #expect(info.limitation?.defaultLimit == 500)
+        #expect(info.limitation?.maxLimit == 5000)
+        #expect(info.limitation?.createdAtUpperLimit == 2_147_483_647)
+        #expect(info.requiresPayment)
+        #expect(!info.requiresAuth)
+        #expect(info.supports(nip: 42))
+    }
+
+    @Test("The banner, the policies and the default limit are written the way they are read")
+    func testNewMembersRoundTrip() throws {
+        let info = RelayInformation(
+            name: "Relay",
+            limitation: RelayLimitation(maxLimit: 5000, defaultLimit: 500),
+            banner: "https://example.com/banner.jpg",
+            privacyPolicy: "https://example.com/privacy.txt",
+            termsOfService: "https://example.com/tos.txt"
+        )
+
+        let encoded = try JSONEncoder().encode(info)
+        let object = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["banner"] as? String == "https://example.com/banner.jpg")
+        #expect(object["privacy_policy"] as? String == "https://example.com/privacy.txt")
+        #expect(object["terms_of_service"] as? String == "https://example.com/tos.txt")
+        #expect((object["limitation"] as? [String: Any])?["default_limit"] as? Int == 500)
+
+        let decoded = try JSONDecoder().decode(RelayInformation.self, from: encoded)
+        #expect(decoded.banner == info.banner)
+        #expect(decoded.privacyPolicy == info.privacyPolicy)
+        #expect(decoded.termsOfService == info.termsOfService)
+        #expect(decoded.limitation?.defaultLimit == 500)
     }
     
     @Test("Special characters in strings")
@@ -522,7 +704,7 @@ struct NIP11Tests {
         #expect(relayInfo.retentionPolicy?.count == 7)
         
         // Verify different retention policy types
-        let policies = relayInfo.retentionPolicy!
+        let policies = try #require(relayInfo.retentionPolicy)
         #expect(policies[0].time == 3600)
         #expect(policies[0].count == nil)
         #expect(policies[0].kinds == nil)
@@ -611,7 +793,7 @@ struct NIP11Tests {
         let decoder = JSONDecoder()
         let relayInfo = try decoder.decode(RelayInformation.self, from: Data(json.utf8))
         
-        let fees = relayInfo.fees!
+        let fees = try #require(relayInfo.fees)
         
         // Verify admission fees
         #expect(fees.admission?.count == 3)

@@ -410,6 +410,65 @@ struct CoreNostrTestSuite {
     #expect(invalidFollowList == nil)
 }
 
+@Test("A follow list read from an event writes back what else the event held")
+func followListKeepsTheRest() async throws {
+    let alice = String(repeating: "a1", count: 32)
+    let bob = String(repeating: "b2", count: 32)
+    let relays = #"{"wss://relay.example.com":{"read":true,"write":true}}"#
+    let event = NostrEvent(
+        pubkey: String(repeating: "c3", count: 32),
+        kind: 3,
+        tags: [
+            ["p", alice, "wss://alice.example.com", "alice"],
+            ["t", "nostr"],
+            ["p", bob],
+            ["a", "34550:\(alice):swift"],
+            ["p"],
+            ["client", "Some Client"]
+        ],
+        content: relays
+    )
+    
+    let list = try #require(NostrFollowList.from(event: event))
+    #expect(list.follows.map(\.pubkey) == [alice, bob])
+    #expect(list.otherTags == [["t", "nostr"], ["a", "34550:\(alice):swift"], ["p"], ["client", "Some Client"]])
+    #expect(list.content == relays)
+    
+    // Following one more person costs the account nothing it had.
+    let carol = String(repeating: "d4", count: 32)
+    let rewritten = list.adding(FollowEntry(pubkey: carol)).removing(pubkey: bob).createEvent(pubkey: event.pubkey)
+    
+    #expect(rewritten.content == relays)
+    #expect(rewritten.tags == [
+        ["p", alice, "wss://alice.example.com", "alice"],
+        ["p", carol],
+        ["t", "nostr"],
+        ["a", "34550:\(alice):swift"],
+        ["p"],
+        ["client", "Some Client"]
+    ])
+    
+    // The other ways of changing a list keep it too.
+    let renamed = list.updatingPetname(for: alice, to: "al").updatingRelayURL(for: bob, to: "wss://bob.example.com")
+    #expect(renamed.otherTags == list.otherTags)
+    #expect(renamed.content == relays)
+    #expect(renamed.petname(for: alice) == "al")
+    #expect(renamed.relayURL(for: bob) == "wss://bob.example.com")
+}
+
+@Test("A follow list saved before it carried other tags still reads")
+func followListDecodesOlderForm() async throws {
+    let saved = Data(#"{"follows":[{"pubkey":"abc","petname":"alice"}]}"#.utf8)
+    
+    let list = try JSONDecoder().decode(NostrFollowList.self, from: saved)
+    #expect(list.follows == [FollowEntry(pubkey: "abc", petname: "alice")])
+    #expect(list.otherTags.isEmpty)
+    #expect(list.content.isEmpty)
+    
+    let full = NostrFollowList(follows: list.follows, otherTags: [["t", "nostr"]], content: "{}")
+    #expect(try JSONDecoder().decode(NostrFollowList.self, from: JSONEncoder().encode(full)) == full)
+}
+
 @Test func followListManagement() async throws {
     let followList = NostrFollowList()
     
@@ -486,9 +545,8 @@ struct CoreNostrTestSuite {
 
 // MARK: - OpenTimestamps Tests (NIP-03)
 @Test func openTimestampsCreation() async throws {
-    // Create mock OTS data with correct magic bytes
-    let otsMagic: [UInt8] = [0x00, 0x4F, 0x54, 0x53] // NUL, 'O', 'T', 'S'
-    let mockOTSData = Data(otsMagic + [0x01, 0x02, 0x03, 0x04]) // Add some mock attestation data
+    // The smallest real .ots file: header, version, digest, one Bitcoin attestation
+    let mockOTSData = try OTSFixture.minimal()
     
     let attestation = NostrOpenTimestamps(
         eventId: "e71c6ea722987debdb60f81f9ea4f604b5ac0664120dd64fb9d23abc4ec7c323",
@@ -500,7 +558,7 @@ struct CoreNostrTestSuite {
     #expect(attestation.relayURL == "wss://relay.example.com")
     #expect(attestation.otsData == mockOTSData)
     #expect(attestation.isValidOTSData())
-    #expect(attestation.otsDataSize == 8)
+    #expect(attestation.otsDataSize == mockOTSData.count)
 }
 
 @Test func openTimestampsEventCreation() async throws {
@@ -525,8 +583,7 @@ struct CoreNostrTestSuite {
 }
 
 @Test func openTimestampsFromEvent() async throws {
-    let otsMagic: [UInt8] = [0x00, 0x4F, 0x54, 0x53]
-    let mockOTSData = Data(otsMagic + [0x01, 0x02, 0x03, 0x04])
+    let mockOTSData = try OTSFixture.minimal()
     let base64OTS = mockOTSData.base64EncodedString()
     
     let keyPair = try KeyPair.generate()
@@ -605,8 +662,8 @@ struct CoreNostrTestSuite {
 }
 
 @Test func openTimestampsValidation() async throws {
-    // Valid OTS data (with magic bytes)
-    let validOTSData = Data([0x00, 0x4F, 0x54, 0x53, 0x01, 0x02, 0x03])
+    // Valid OTS data (a whole, well-formed file)
+    let validOTSData = try OTSFixture.minimal()
     let validAttestation = NostrOpenTimestamps(eventId: String(repeating: "e", count: 64), otsData: validOTSData)
     #expect(validAttestation.isValidOTSData())
     
@@ -787,14 +844,49 @@ struct CoreNostrTestSuite {
     #expect(decryptedMessage == originalMessage)
 }
 
+@Test("A random past timestamp lies in its window, and no window is now")
+func randomizedPastTimestampWindow() async throws {
+    let before = Date()
+    for _ in 0..<200 {
+        let stamp = CoreNostr.randomizedPastTimestamp(window: 60)
+        #expect(stamp <= Date())
+        #expect(stamp >= before.addingTimeInterval(-60))
+    }
+    
+    // A window that is no length of time used to be an invalid range, and a trap.
+    let noWindows: [TimeInterval] = [0, -5, -TimeInterval.infinity, .infinity, .nan]
+    for window in noWindows {
+        let stamp = CoreNostr.randomizedPastTimestamp(window: window)
+        #expect(abs(stamp.timeIntervalSince(before)) < 5, "window \(window)")
+    }
+}
+
 @Test func directMessageContentValidation() async throws {
-    // Valid encrypted content format
-    let validContent = "dGVzdA==?iv=MTIzNDU2Nzg5MGFiY2RlZg=="
+    // Valid encrypted content format: one AES block, and an IV of one block
+    let block = Data(repeating: 0xab, count: 16).base64EncodedString()
+    let validContent = "\(block)?iv=MTIzNDU2Nzg5MGFiY2RlZg=="
     let validMessage = NostrDirectMessage(
         recipientPublicKey: "test123",
         encryptedContent: validContent
     )
     #expect(validMessage.isValidEncryptedContent())
+    
+    // What NIP-04 encryption really produces is valid
+    let sender = try KeyPair(privateKey: "0000000000000000000000000000000000000000000000000000000000000001")
+    let recipient = try KeyPair(privateKey: "0000000000000000000000000000000000000000000000000000000000000002")
+    let real = try NostrCrypto.encryptMessage("hello", with: try sender.getSharedSecret(with: recipient.publicKey))
+    #expect(NostrDirectMessage(recipientPublicKey: recipient.publicKey, encryptedContent: real).isValidEncryptedContent())
+    
+    // Base64 on both sides of "?iv=" is not enough: the sizes have to be those of AES-CBC
+    for content in [
+        "dGVzdA==?iv=MTIzNDU2Nzg5MGFiY2RlZg==",        // four bytes of "ciphertext"
+        "\(block)?iv=dGVzdA==",                        // four bytes of "IV"
+        "?iv=MTIzNDU2Nzg5MGFiY2RlZg==",                // no ciphertext
+        "\(block)?nonce=MTIzNDU2Nzg5MGFiY2RlZg==",     // another parameter
+        "\(block)?iv=MTIzNDU2Nzg5MGFiY2RlZg==?iv=MTIzNDU2Nzg5MGFiY2RlZg=="
+    ] {
+        #expect(!NostrDirectMessage(recipientPublicKey: "test123", encryptedContent: content).isValidEncryptedContent(), "\(content)")
+    }
     
     // Invalid content format (missing IV)
     let invalidContent1 = "dGVzdA=="
@@ -1009,7 +1101,7 @@ struct CoreNostrTestSuite {
     let response = NostrNIP05Response(
         names: [
             "bob": "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9",
-            "alice": "a1234567890123456789012345678901234567890123456789012345678901234"
+            "alice": "a123456789012345678901234567890123456789012345678901234567890123"
         ],
         relays: [
             "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9": [
@@ -1020,7 +1112,7 @@ struct CoreNostrTestSuite {
     )
     
     #expect(response.publicKey(for: "bob") == "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9")
-    #expect(response.publicKey(for: "alice") == "a1234567890123456789012345678901234567890123456789012345678901234")
+    #expect(response.publicKey(for: "alice") == "a123456789012345678901234567890123456789012345678901234567890123")
     #expect(response.publicKey(for: "unknown") == nil)
     
     let relayURLs = response.relayURLs(for: "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9")
@@ -1028,7 +1120,7 @@ struct CoreNostrTestSuite {
     #expect(relayURLs.contains("wss://relay.example.com"))
     #expect(relayURLs.contains("wss://relay2.example.com"))
     
-    let noRelayURLs = response.relayURLs(for: "a1234567890123456789012345678901234567890123456789012345678901234")
+    let noRelayURLs = response.relayURLs(for: "a123456789012345678901234567890123456789012345678901234567890123")
     #expect(noRelayURLs.isEmpty)
 }
 
@@ -1096,16 +1188,18 @@ struct CoreNostrTestSuite {
 }
 
 @Test func nip05ResponseJSONSerialization() async throws {
+    // A name is only ever answered with what is a public key.
+    let pubkey = "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9"
     let response = NostrNIP05Response(
-        names: ["bob": "pubkey123"],
-        relays: ["pubkey123": ["wss://relay.com"]]
+        names: ["bob": pubkey],
+        relays: [pubkey: ["wss://relay.com"]]
     )
     
     let jsonData = try JSONEncoder().encode(response)
     let decodedResponse = try JSONDecoder().decode(NostrNIP05Response.self, from: jsonData)
     
-    #expect(decodedResponse.publicKey(for: "bob") == "pubkey123")
-    #expect(decodedResponse.relayURLs(for: "pubkey123") == ["wss://relay.com"])
+    #expect(decodedResponse.publicKey(for: "bob") == pubkey)
+    #expect(decodedResponse.relayURLs(for: pubkey) == ["wss://relay.com"])
 }
 
 @Test func nip05IdentifierEquality() async throws {
@@ -1120,45 +1214,9 @@ struct CoreNostrTestSuite {
     #expect(set.count == 2) // identifier1 and identifier2 are the same
 }
 
-// MARK: - Mock NIP-05 Tests (without network calls)
-@Test func nip05MockVerification() async throws {
-    // Since we can't make real network calls in tests, we'll test the structure
-    // and error handling of the verifier
-    
-    let identifier = try NostrNIP05Identifier(identifier: "test@invalid-domain-that-should-not-exist.xyz")
-    let verifier = NostrNIP05Verifier(timeout: 1.0) // Short timeout
-    
-    // This should fail due to network error (domain doesn't exist)
-    do {
-        _ = try await verifier.verify(identifier: identifier, publicKey: "testpubkey")
-        // If it somehow succeeds, that's fine for the test structure
-    } catch {
-        // Expected to fail due to invalid domain
-        #expect(error is NostrError || error is URLError)
-    }
-}
-
-@Test func nip05CoreNostrAPI() async throws {
-    // Test the CoreNostr convenience methods structure
-    
-    // This should fail due to network error, but we're testing the API structure
-    do {
-        _ = try await CoreNostr.verifyNIP05(
-            identifier: "test@invalid-domain.xyz",
-            publicKey: "testpubkey"
-        )
-    } catch {
-        // Expected to fail, testing API structure
-        #expect(error is NostrError || error is URLError)
-    }
-    
-    do {
-        _ = try await CoreNostr.discoverNIP05(identifier: "test@invalid-domain.xyz")
-    } catch {
-        // Expected to fail, testing API structure
-        #expect(error is NostrError || error is URLError)
-    }
-}
+// The verifier, its transport and the facade (`CoreNostr.verifyNIP05`, `discoverNIP05`)
+// are tested in NIP05Tests.swift, against a transport that answers from memory. The two
+// tests that stood here asked a real resolver for a domain that does not exist.
 
 // MARK: - NIP-06 Tests (Key derivation from mnemonic seed phrase)
 @Test func bip39EntropyGeneration() async throws {

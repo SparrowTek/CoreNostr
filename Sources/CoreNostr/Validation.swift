@@ -292,12 +292,18 @@ public enum Validation {
     
     /// Validates a relay URL format.
     ///
+    /// A relay's address is a WebSocket address with a host: `ws://` or `wss://`, and
+    /// something to connect to behind it.
+    ///
     /// - Parameter urlString: The URL string to validate
     /// - Returns: True if the URL is valid for a relay
     public static func isValidRelayURL(_ urlString: String) -> Bool {
-        guard let url = URL(string: urlString) else { return false }
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "ws" || scheme == "wss"
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
+              let host = url.host(percentEncoded: false) else {
+            return false
+        }
+        return !host.isEmpty
     }
     
     /// Validates a relay URL format, throwing if invalid.
@@ -306,10 +312,37 @@ public enum Validation {
     /// - Throws: NostrError if the URL is invalid
     public static func validateRelayURL(_ urlString: String) throws {
         guard isValidRelayURL(urlString) else {
-            throw NostrError.invalidURI(uri: urlString, reason: "Relay URL must use ws:// or wss:// scheme")
+            throw NostrError.invalidURI(uri: urlString, reason: "Relay URL must use ws:// or wss:// and name a host")
         }
     }
     
+    // MARK: - Host Name Validation
+
+    /// Whether text is a host name and nothing else: at least two labels of letters,
+    /// digits, hyphens and underscores, separated by dots.
+    ///
+    /// This is the check for text that is about to become the host of a URL — the domain of
+    /// a NIP-05 name or of a Lightning address. Text that passes can name a host and
+    /// cannot do anything else: it has no port, no path, no user, no escapes.
+    ///
+    /// - Parameter text: The text to check; lower-case letters only
+    static func isHostName(_ text: some StringProtocol) -> Bool {
+        guard text.utf8.count <= 253 else { return false }
+
+        let labels = text.split(separator: ".", omittingEmptySubsequences: false)
+        return labels.count >= 2 && labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" && label.utf8.allSatisfy { byte in
+                switch byte {
+                case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+                     UInt8(ascii: "-"), UInt8(ascii: "_"):
+                    true
+                default:
+                    false
+                }
+            }
+        }
+    }
+
     // MARK: - Event Kind Validation
     
     /// Validates that an event kind is within the valid range.

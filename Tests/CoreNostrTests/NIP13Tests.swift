@@ -104,33 +104,15 @@ struct NIP13Tests {
         #expect(ProofOfWork.verify(event: minedEvent, minimumDifficulty: 0))
     }
     
-    @Test("Mining with custom configuration", .disabled("Timeout issues"))
+    @Test("Mining walks the configured range of nonces and reports after each batch")
     func testMiningConfiguration() async throws {
-        actor ProgressCollector {
-            var updates: [(UInt64, Double)] = []
-            
-            func append(_ update: (UInt64, Double)) {
-                updates.append(update)
-            }
-            
-            func getUpdates() -> [(UInt64, Double)] {
-                updates
-            }
-        }
-        
-        let progressCollector = ProgressCollector()
-        
+        let (progress, continuation) = AsyncStream.makeStream(of: UInt64.self)
         let config = ProofOfWork.MiningConfig(
             batchSize: 100,
             startNonce: 1000,
-            maxNonce: 10000,
-            progressHandler: { nonce, hashRate in
-                Task {
-                    await progressCollector.append((nonce, hashRate))
-                }
-            }
+            maxNonce: 1500,
+            progressHandler: { nonce, _ in continuation.yield(nonce) }
         )
-        
         let event = NostrEvent(
             pubkey: keyPair.publicKey,
             createdAt: Date(),
@@ -138,25 +120,38 @@ struct NIP13Tests {
             tags: [],
             content: "Custom config test"
         )
-        
-        do {
-            let minedEvent = try await ProofOfWork.mine(
-                event: event,
-                targetDifficulty: 8,  // Lower difficulty for limited nonce range
-                config: config
-            )
-            
-            // Check nonce is in expected range
-            #expect(minedEvent.powNonce! >= 1000)
-            #expect(minedEvent.powNonce! <= 10000)
-            
-            // Should have progress updates
-            let updates = await progressCollector.getUpdates()
-            #expect(!updates.isEmpty)
-        } catch ProofOfWork.PoWError.nonceOverflow {
-            // Expected if we can't find solution in range
-            #expect(Bool(true))
+
+        // No id has 255 leading zero bits: the whole range is walked, then it has run out.
+        await #expect(throws: ProofOfWork.PoWError.nonceOverflow) {
+            try await ProofOfWork.mine(event: event, targetDifficulty: 255, config: config)
         }
+        continuation.finish()
+
+        var reported: [UInt64] = []
+        for await nonce in progress {
+            reported.append(nonce)
+        }
+        #expect(reported == [1100, 1200, 1300, 1400, 1500])
+    }
+
+    @Test("Mining starts at the configured nonce")
+    func testMiningStartNonce() async throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            createdAt: Date(),
+            kind: EventKind.textNote.rawValue,
+            tags: [],
+            content: "Start nonce test"
+        )
+
+        let mined = try await ProofOfWork.mine(
+            event: event,
+            targetDifficulty: 4,
+            config: ProofOfWork.MiningConfig(startNonce: 1000)
+        )
+
+        #expect(try #require(mined.powNonce) >= 1000)
+        #expect(ProofOfWork.verify(event: mined, minimumDifficulty: 4))
     }
     
     @Test("Mining with timeout")
@@ -185,7 +180,7 @@ struct NIP13Tests {
         }
     }
     
-    @Test("Mining cancellation", .disabled("Potentially flaky"))
+    @Test("Mining stops when its task is cancelled")
     func testMiningCancellation() async throws {
         let event = NostrEvent(
             pubkey: keyPair.publicKey,
@@ -194,27 +189,19 @@ struct NIP13Tests {
             tags: [],
             content: "Cancellation test"
         )
-        
-        // Start mining task with high difficulty
+
+        // No id has 255 leading zero bits, so nothing but the cancellation ends this.
         let task = Task {
             try await ProofOfWork.mine(
                 event: event,
-                targetDifficulty: 10  // Moderate difficulty
+                targetDifficulty: 255,
+                config: ProofOfWork.MiningConfig(batchSize: 100)
             )
         }
-        
-        // Cancel after a short delay
-        try await Task.sleep(nanoseconds: 10_000_000)  // 10ms
         task.cancel()
-        
-        do {
-            _ = try await task.result.get()
-            Issue.record("Should have been cancelled")
-        } catch ProofOfWork.PoWError.miningCancelled {
-            // Expected
-            #expect(Bool(true))
-        } catch {
-            Issue.record("Wrong error type: \(error)")
+
+        await #expect(throws: ProofOfWork.PoWError.miningCancelled) {
+            try await task.value
         }
     }
     

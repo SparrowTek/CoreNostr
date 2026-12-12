@@ -86,7 +86,7 @@ public enum NIP17 {
         let dmEvent = NostrEvent(
             unvalidatedId: "", // Will be calculated when needed
             pubkey: senderKeyPair.publicKey,
-            createdAt: Int64(Date().timeIntervalSince1970),
+            createdAt: Date().unixSeconds,
             kind: EventKind.directMessage,
             tags: tags,
             content: content,
@@ -138,7 +138,11 @@ public enum NIP17 {
     ///   - fileHash: SHA-256 hash of the encrypted file
     ///   - senderKeyPair: The sender's key pair
     ///   - recipientPublicKeys: Array of recipient public keys
+    ///   - replyTo: The id of the message this one answers
+    ///   - subject: The conversation's title
     ///   - additionalMetadata: Optional additional metadata (size, dim, blurhash, etc.)
+    ///   - relayUrls: For each recipient that has one, the relay to name in
+    ///     that recipient's `p` tag, by public key
     /// - Returns: Array of gift-wrapped events
     public static func createFileMessage(
         fileUrl: String,
@@ -200,7 +204,7 @@ public enum NIP17 {
         let fileEvent = NostrEvent(
             unvalidatedId: "",
             pubkey: senderKeyPair.publicKey,
-            createdAt: Int64(Date().timeIntervalSince1970),
+            createdAt: Date().unixSeconds,
             kind: EventKind.fileMessage,
             tags: tags,
             content: fileUrl,
@@ -392,7 +396,7 @@ public enum NIP17 {
         let rumor = NostrEvent(
             unvalidatedId: "",
             pubkey: sender,
-            createdAt: Int64(createdAt.timeIntervalSince1970),
+            createdAt: createdAt.unixSeconds,
             kind: EventKind.directMessage,
             tags: tags,
             content: content,
@@ -474,9 +478,16 @@ extension EventKind {
 
 public extension Filter {
     /// Create a filter for receiving gift-wrapped DMs
+    ///
+    /// A gift wrap does not say when its message was written: NIP-59 moves the wrap's
+    /// own timestamp up to two days into the past, so that it tells an observer
+    /// nothing. A message sent a minute ago may therefore sit on the relay under a
+    /// time two days old. The filter allows for that — it asks from
+    /// ``NIP59/timestampWindow`` before `since` — and so returns wraps of older
+    /// messages too; the real time of each is in the rumor, once it is opened.
     /// - Parameters:
     ///   - recipientPubkey: The recipient's public key
-    ///   - since: Optional timestamp to filter events after
+    ///   - since: The time from which messages are wanted
     ///   - limit: Maximum number of events to return
     /// - Returns: A filter for gift-wrapped events
     static func giftWrappedDMs(
@@ -487,7 +498,11 @@ public extension Filter {
         var filter = Filter()
         filter.kinds = [EventKind.giftWrap]
         filter.p = [recipientPubkey]
-        filter.since = since
+        filter.since = since.map { moment in
+            // Never below zero, and never an overflow: what is taken off is at most the value itself.
+            let wanted = max(moment, 0)
+            return wanted - min(wanted, Int64(NIP59.timestampWindow))
+        }
         filter.limit = limit
         return filter
     }

@@ -37,13 +37,13 @@ public enum NIP58 {
     // MARK: - Event Kinds
     
     /// Badge Definition event kind (parameterized replaceable)
-    public static let badgeDefinitionKind = 30009
+    public static let badgeDefinitionKind = EventKind.badgeDefinition
     
     /// Badge Award event kind
-    public static let badgeAwardKind = 8
+    public static let badgeAwardKind = EventKind.badgeAward
     
     /// Profile Badges event kind (parameterized replaceable)
-    public static let profileBadgesKind = 30008
+    public static let profileBadgesKind = EventKind.profileBadges
     
     // MARK: - Badge Definition
     
@@ -86,10 +86,10 @@ public enum NIP58 {
             tags.append(["image", image])
         }
         
-        // Optional: thumbnails
+        // Optional: thumbnails. NIP-58: the address first, then the dimensions.
         if let thumbnails = thumbnails {
             for (size, url) in thumbnails.sorted(by: { $0.key.pixels < $1.key.pixels }) {
-                tags.append(["thumb", "\(size.pixels)x\(size.pixels)", url])
+                tags.append(["thumb", url, "\(size.pixels)x\(size.pixels)"])
             }
         }
         
@@ -105,7 +105,7 @@ public enum NIP58 {
     }
     
     /// Thumbnail sizes for badge images
-    public enum ThumbnailSize: Int, CaseIterable {
+    public enum ThumbnailSize: Int, CaseIterable, Sendable {
         case tiny = 16
         case small = 32
         case medium = 64
@@ -127,7 +127,9 @@ public enum NIP58 {
     ///   - content: Optional award message
     ///   - keyPair: The issuer's key pair
     /// - Returns: A signed badge award event
-    /// - Throws: NostrError if signing fails
+    /// - Throws: NostrError if the event is no badge definition, if `keyPair` is not the
+    ///   key that defined the badge (only a badge's issuer awards it), if nobody is
+    ///   awarded, or if signing fails
     public static func createBadgeAward(
         badgeDefinition: NostrEvent,
         awardedTo: [PublicKey],
@@ -136,6 +138,12 @@ public enum NIP58 {
     ) throws -> NostrEvent {
         guard badgeDefinition.kind == badgeDefinitionKind else {
             throw NostrError.invalidEvent(reason: .invalidKind)
+        }
+        guard badgeDefinition.pubkey == keyPair.publicKey else {
+            throw NostrError.notPermitted(operation: "badge award", reason: "Only the issuer of a badge can award it")
+        }
+        guard !awardedTo.isEmpty else {
+            throw NostrError.validationError(field: "awardedTo", reason: "A badge award names at least one public key")
         }
         
         // Extract d tag value from badge definition
@@ -187,7 +195,7 @@ public enum NIP58 {
         // Add ordered pairs of a and e tags
         for badge in badges {
             tags.append(["a", badge.badgeDefinitionTag])
-            tags.append(["e", badge.badgeAwardEventId])
+            tags.append(badge.relayHint.map { ["e", badge.badgeAwardEventId, $0] } ?? ["e", badge.badgeAwardEventId])
         }
         
         let event = NostrEvent(
@@ -202,15 +210,21 @@ public enum NIP58 {
     }
     
     /// Represents a badge to display on a profile
-    public struct BadgeDisplay {
+    public struct BadgeDisplay: Sendable, Hashable {
         /// The "a" tag value for the badge definition
         public let badgeDefinitionTag: String
         
         /// The event ID of the badge award
         public let badgeAwardEventId: EventID
         
+        /// A relay the badge award can be found on
+        public let relayHint: String?
+        
         /// Creates a badge display from a badge definition and award
-        public init(definition: NostrEvent, award: NostrEvent) throws {
+        ///
+        /// - Throws: NostrError if the events are not a definition and an award, or if
+        ///   the award is not an award of this badge by its issuer
+        public init(definition: NostrEvent, award: NostrEvent, relayHint: String? = nil) throws {
             guard definition.kind == badgeDefinitionKind else {
                 throw NostrError.invalidEvent(reason: .invalidKind)
             }
@@ -220,19 +234,66 @@ public enum NIP58 {
             }
             
             // Extract d tag from definition
-            guard let dTag = definition.tags.first(where: { $0.count >= 2 && $0[0] == "d" }),
-                  let identifier = dTag.count >= 2 ? dTag[1] : nil else {
+            guard let identifier = definition.tags.first(where: { $0.count >= 2 && $0[0] == "d" })?[1] else {
                 throw NostrError.missingField(field: "d tag", in: "badge definition")
             }
             
-            self.badgeDefinitionTag = "\(badgeDefinitionKind):\(definition.pubkey):\(identifier)"
+            let coordinate = "\(badgeDefinitionKind):\(definition.pubkey):\(identifier)"
+            guard parseBadgeAward(from: award)?.badgeReference == coordinate else {
+                throw NostrError.validationError(field: "award", reason: "The award is not an award of this badge by its issuer")
+            }
+            
+            self.badgeDefinitionTag = coordinate
             self.badgeAwardEventId = award.id
+            self.relayHint = relayHint
         }
         
         /// Creates a badge display with explicit values
-        public init(badgeDefinitionTag: String, badgeAwardEventId: EventID) {
+        public init(badgeDefinitionTag: String, badgeAwardEventId: EventID, relayHint: String? = nil) {
             self.badgeDefinitionTag = badgeDefinitionTag
             self.badgeAwardEventId = badgeAwardEventId
+            self.relayHint = relayHint
+        }
+    }
+    
+    /// A picture of a badge: one of its thumbnails.
+    public struct BadgeImage: Sendable, Hashable {
+        /// Where the picture is
+        public let url: String
+        
+        /// Its width in pixels, where the definition says
+        public let width: Int?
+        
+        /// Its height in pixels, where the definition says
+        public let height: Int?
+        
+        public init(url: String, width: Int? = nil, height: Int? = nil) {
+            self.url = url
+            self.width = width
+            self.height = height
+        }
+        
+        /// Reads a `thumb` tag: `["thumb", <url>, "<width>x<height>"]`, the dimensions
+        /// being optional. Definitions written by older versions of this library have
+        /// the two the other way round; those are read as well.
+        init?(thumbTag tag: [String]) {
+            guard tag.count >= 2, tag[0] == "thumb" else { return nil }
+            
+            if tag.count >= 3, let size = Self.size(tag[1]), Self.size(tag[2]) == nil {
+                self.init(url: tag[2], width: size.width, height: size.height)
+            } else {
+                let size = tag.count >= 3 ? Self.size(tag[2]) : nil
+                self.init(url: tag[1], width: size?.width, height: size?.height)
+            }
+        }
+        
+        /// `256x256` as two numbers above zero.
+        private static func size(_ text: String) -> (width: Int, height: Int)? {
+            let parts = text.split(separator: "x", omittingEmptySubsequences: false)
+            guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]), width > 0, height > 0 else {
+                return nil
+            }
+            return (width, height)
         }
     }
     
@@ -253,33 +314,46 @@ public enum NIP58 {
         let description = event.tags.first(where: { $0.count >= 2 && $0[0] == "description" })?[1]
         let image = event.tags.first(where: { $0.count >= 2 && $0[0] == "image" })?[1]
         
-        var thumbnails: [String: String] = [:]
-        for tag in event.tags where tag.count >= 3 && tag[0] == "thumb" {
-            thumbnails[tag[1]] = tag[2]
-        }
-        
         return BadgeDefinition(
             event: event,
             identifier: identifier,
             name: name,
             description: description,
             image: image,
-            thumbnails: thumbnails.isEmpty ? nil : thumbnails
+            thumbnails: event.tags.compactMap(BadgeImage.init(thumbTag:))
         )
     }
     
     /// Parsed badge definition
-    public struct BadgeDefinition {
+    public struct BadgeDefinition: Sendable {
         public let event: NostrEvent
         public let identifier: String
         public let name: String?
         public let description: String?
         public let image: String?
-        public let thumbnails: [String: String]?
+        
+        /// The thumbnails of the image, in the order the definition lists them
+        public let thumbnails: [BadgeImage]
         
         /// The issuer's public key
         public var issuer: PublicKey {
             event.pubkey
+        }
+        
+        /// The address awards and profiles name the badge by: `30009:<issuer>:<identifier>`
+        public var coordinate: String {
+            "\(NIP58.badgeDefinitionKind):\(issuer):\(identifier)"
+        }
+        
+        /// The thumbnail to show in a space `width` pixels wide: the smallest one that
+        /// is at least that wide, or failing that the widest there is.
+        ///
+        /// Thumbnails that do not say how wide they are come last.
+        public func thumbnail(forWidth width: Int) -> BadgeImage? {
+            let sized = thumbnails
+                .compactMap { thumbnail in thumbnail.width.map { (thumbnail: thumbnail, width: $0) } }
+                .sorted { $0.width < $1.width }
+            return (sized.first { $0.width >= width } ?? sized.last)?.thumbnail ?? thumbnails.first
         }
         
         /// When the badge was defined
@@ -289,12 +363,19 @@ public enum NIP58 {
     }
     
     /// Parses a badge award from an event.
+    ///
+    /// A badge is awarded by whoever defined it, and by nobody else: an event that
+    /// "awards" a badge of another key's making is no award and is not returned.
+    ///
+    /// - Returns: The award; nil unless the event is a kind 8 event that names a badge
+    ///   definition of its own author and at least one public key
     public static func parseBadgeAward(from event: NostrEvent) -> BadgeAward? {
         guard event.kind == badgeAwardKind else {
             return nil
         }
         
-        guard let aTag = event.tags.first(where: { $0.count >= 2 && $0[0] == "a" }) else {
+        guard let reference = event.tags.first(where: { $0.count >= 2 && $0[0] == "a" })?[1],
+              issuer(ofBadgeAt: reference) == event.pubkey else {
             return nil
         }
         
@@ -308,14 +389,41 @@ public enum NIP58 {
         
         return BadgeAward(
             event: event,
-            badgeReference: aTag[1],
+            badgeReference: reference,
             awardedTo: awardedTo,
             message: event.content.isEmpty ? nil : event.content
         )
     }
     
+    /// The key that defined the badge at an address `30009:<pubkey>:<identifier>`; nil
+    /// for text that is not the address of a badge definition.
+    public static func issuer(ofBadgeAt coordinate: String) -> PublicKey? {
+        let parts = coordinate.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == String(badgeDefinitionKind), Validation.isValidPublicKey(String(parts[1])) else {
+            return nil
+        }
+        return String(parts[1])
+    }
+    
+    /// Whether `award` is what a profile's badge claims it is: the award the profile
+    /// names, of the badge the profile names, by that badge's issuer, to `recipient`.
+    ///
+    /// A profile lists badges by naming events. Anyone can name any event; a badge is
+    /// only to be shown once the award has been fetched and holds up.
+    ///
+    /// - Parameters:
+    ///   - display: The pair a profile badges event lists
+    ///   - award: The event with the id the pair names (verify its signature first)
+    ///   - recipient: The author of the profile badges event
+    public static func isAwarded(_ display: BadgeDisplay, by award: NostrEvent, to recipient: PublicKey) -> Bool {
+        guard award.id == display.badgeAwardEventId, let parsed = parseBadgeAward(from: award) else {
+            return false
+        }
+        return parsed.badgeReference == display.badgeDefinitionTag && parsed.awardedTo.contains(recipient)
+    }
+    
     /// Parsed badge award
-    public struct BadgeAward {
+    public struct BadgeAward: Sendable {
         public let event: NostrEvent
         public let badgeReference: String
         public let awardedTo: [PublicKey]
@@ -333,6 +441,15 @@ public enum NIP58 {
     }
     
     /// Parses profile badges from an event.
+    ///
+    /// The badges are the consecutive pairs of an `a` tag and an `e` tag, in order; an
+    /// `a` without its `e`, or an `e` without its `a`, is ignored, as NIP-58 has it.
+    ///
+    /// What a profile lists is a claim. Check each pair with
+    /// ``isAwarded(_:by:to:)`` before showing it.
+    ///
+    /// - Returns: The badges the profile lists — none for a profile that shows none;
+    ///   nil only if the event is not a profile badges event
     public static func parseProfileBadges(from event: NostrEvent) -> [BadgeDisplay]? {
         guard event.kind == profileBadgesKind else {
             return nil
@@ -343,23 +460,28 @@ public enum NIP58 {
         }
         
         var badges: [BadgeDisplay] = []
-        var currentATag: String?
+        var definition: String?
         
         for tag in event.tags {
-            if tag.count >= 2 {
-                if tag[0] == "a" {
-                    currentATag = tag[1]
-                } else if tag[0] == "e", let aTag = currentATag {
+            switch (tag.first, tag.count >= 2) {
+            case ("a", true):
+                definition = tag[1]
+            case ("e", true):
+                if let definition {
                     badges.append(BadgeDisplay(
-                        badgeDefinitionTag: aTag,
-                        badgeAwardEventId: tag[1]
+                        badgeDefinitionTag: definition,
+                        badgeAwardEventId: tag[1],
+                        relayHint: tag.count > 2 && !tag[2].isEmpty ? tag[2] : nil
                     ))
-                    currentATag = nil
                 }
+                definition = nil
+            default:
+                // Only an `e` tag right behind its `a` tag makes a pair.
+                definition = nil
             }
         }
         
-        return badges.isEmpty ? nil : badges
+        return badges
     }
 }
 
@@ -376,16 +498,11 @@ extension Filter {
         issuers: [PublicKey]? = nil,
         identifiers: [String]? = nil
     ) -> Filter {
-        let filter = Filter(
+        Filter(
             authors: issuers,
-            kinds: [NIP58.badgeDefinitionKind]
+            kinds: [NIP58.badgeDefinitionKind],
+            tags: identifiers.map { ["d": $0] }
         )
-        
-        // Note: d tag filtering would need relay support for #d tag filtering
-        // which is not currently in the Filter model
-        _ = identifiers
-        
-        return filter
     }
     
     /// Creates a filter for badge award events.
@@ -421,4 +538,17 @@ extension Filter {
             kinds: [NIP58.profileBadgesKind]
         )
     }
+}
+
+// MARK: - EventKind Constants
+
+extension EventKind {
+    /// NIP-58: badge award
+    public static let badgeAward = 8
+
+    /// NIP-58: the badges an account shows on its profile
+    public static let profileBadges = 30008
+
+    /// NIP-58: badge definition
+    public static let badgeDefinition = 30009
 }

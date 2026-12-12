@@ -196,8 +196,9 @@ public enum ConnectionState: Sendable, Equatable {
 /// 
 /// ## Usage
 /// ```swift
+/// guard let url = URL(string: "wss://relay.example.com") else { return }
 /// let relay = RelayConnection()
-/// try await relay.connect(to: URL(string: "wss://relay.example.com")!)
+/// try await relay.connect(to: url)
 /// 
 /// // Send a message
 /// try await relay.send(.event(signedEvent))
@@ -337,8 +338,10 @@ public class RelayConnection {
 /// ## Usage
 /// ```swift
 /// let pool = RelayPool()
-/// try await pool.addRelay(URL(string: "wss://relay1.example.com")!)
-/// try await pool.addRelay(URL(string: "wss://relay2.example.com")!)
+/// for address in ["wss://relay1.example.com", "wss://relay2.example.com"] {
+///     guard let url = URL(string: address) else { continue }
+///     try await pool.addRelay(url)
+/// }
 /// 
 /// // Broadcast to all relays
 /// await pool.publishEvent(signedEvent)

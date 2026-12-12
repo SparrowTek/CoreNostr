@@ -41,74 +41,68 @@ public struct Security: Sendable {
         }
     }
     
-    /// Securely clears a string from memory
-    /// - Parameter string: The string to clear
+    /// Empties a string. This does **not** wipe a secret from memory.
+    ///
+    /// A Swift `String` gives no access to its storage: its bytes may be shared with
+    /// copies, kept inline in the value, or already copied elsewhere, and none of
+    /// that can be overwritten from here. Keep secrets in `Data` and clear that with
+    /// the `Data` form of this function.
+    /// - Parameter string: The string to empty
+    @available(*, deprecated, message: "A String cannot be wiped from memory; this only empties it. Keep secrets in Data and clear that.")
     public static func secureClear(_ string: inout String) {
-        // Create mutable data from string
-        var data = Data(string.utf8)
-        secureClear(&data)
-        // Replace string content with empty
         string = ""
     }
     
     /// Validates that a string doesn't contain sensitive patterns
+    ///
+    /// A heuristic for text about to be shown or logged: it knows what key material
+    /// looks like (see ``redactSecrets(in:)``) and a few words that tend to stand
+    /// next to secrets. A mnemonic, for one, looks like any twelve words.
     /// - Parameter string: The string to validate
     /// - Returns: True if the string appears safe, false if it may contain secrets
     public static func validateNoSecrets(_ string: String) -> Bool {
-        // Check for common patterns that might indicate secrets
-        let lowerString = string.lowercased()
-        
-        // Check for hex strings that look like keys (64 chars for private keys)
-        if string.isHex(length: 64) {
-            return false
-        }
-
-        // Check for hex strings that might be signatures (128 chars)
-        if string.isHex(length: 128) {
+        guard redactSecrets(in: string) == string else {
             return false
         }
         
         // Check for common secret indicators
+        let lowerString = string.lowercased()
         let secretPatterns = [
             "privatekey", "private_key", "privkey",
             "secretkey", "secret_key",
-            "nsec1", // Nostr private key bech32
+            "nsec1", "ncryptsec1", // Nostr private keys in bech32, plain and encrypted
             "seed", "mnemonic",
             "password", "passphrase"
         ]
         
-        for pattern in secretPatterns {
-            if lowerString.contains(pattern) {
-                return false
-            }
-        }
-        
-        return true
+        return !secretPatterns.contains { lowerString.contains($0) }
     }
     
     /// Redacts sensitive information from error messages
     /// - Parameter error: The error to redact
     /// - Returns: A safe error description
     public static func redactedErrorDescription(_ error: Error) -> String {
-        let description = error.localizedDescription
-        
-        // Redact hex strings that might be keys
-        let hexPattern = #"\b[0-9a-fA-F]{64,128}\b"#
-        let redacted = description.replacingOccurrences(
-            of: hexPattern,
-            with: "[REDACTED]",
-            options: .regularExpression
-        )
-        
-        // Redact nsec bech32 strings
-        let nsecPattern = #"\bnsec1[a-z0-9]{58,}\b"#
-        let finalRedacted = redacted.replacingOccurrences(
-            of: nsecPattern,
-            with: "[REDACTED_PRIVATE_KEY]",
-            options: .regularExpression
-        )
-        
-        return finalRedacted
+        redactSecrets(in: error.localizedDescription)
+    }
+    
+    /// Blanks out what looks like key material in text meant for a log or a message.
+    ///
+    /// Nothing of a match is kept — not its first characters, not its last:
+    /// - a private key in bech32, plain (`nsec1…`) or encrypted (`ncryptsec1…`), in
+    ///   either case, becomes `[REDACTED_PRIVATE_KEY]`;
+    /// - the value of a `secret=` parameter, as bunker, nostrconnect and wallet
+    ///   connect links carry one, becomes `[REDACTED]`;
+    /// - any run of 64 or more hex digits becomes `[REDACTED]`. That is private
+    ///   keys, shared secrets and signatures — and event ids and public keys, which
+    ///   look the same as a private key and so cannot be let through.
+    ///
+    /// - Parameter text: The text
+    /// - Returns: The text without what was found
+    public static func redactSecrets(in text: String) -> String {
+        text
+            .replacing(/(?i)(?:nsec|ncryptsec)1[02-9ac-hj-np-z]{6,}/, with: "[REDACTED_PRIVATE_KEY]")
+            .replacing(/(?i)\bsecret=[^&\s"'<>]+/, with: "secret=[REDACTED]")
+            .replacing(/[0-9a-fA-F]{64,}/, with: "[REDACTED]")
     }
 }
 
@@ -188,11 +182,10 @@ public protocol SecureDataHandling {
 
 /// Extension to make KeyPair conform to SecureDataHandling
 extension KeyPair: SecureDataHandling {
-    public mutating func secureClear() {
-        // Note: Since KeyPair properties are let constants, we can't truly clear them
-        // This is a limitation of the current design
-        // In production, consider using a class with mutable properties for true secure clearing
-    }
+    /// Does nothing. A `KeyPair` holds its keys as immutable strings, which cannot
+    /// be wiped (no Swift `String` can); the key leaves memory
+    /// when the last copy of the value does. Do not rely on this call.
+    public mutating func secureClear() {}
     
     public func redactedDescription() -> String {
         return "KeyPair(publicKey: \(publicKey), privateKey: [REDACTED])"

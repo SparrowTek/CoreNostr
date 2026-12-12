@@ -318,4 +318,195 @@ struct NIP51Tests {
         let item2 = ListItem(fromTag: single)
         #expect(item2 == nil)
     }
+
+    // MARK: - Relay markers
+
+    @Test("What a relay is used for survives reading and writing a relay list")
+    func testRelayMarkers() throws {
+        let tags = [
+            ["r", "wss://both.example.com"],
+            ["r", "wss://read.example.com", "read"],
+            ["r", "wss://write.example.com", "write"]
+        ]
+        let event = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.relayList.rawValue, tags: tags, content: ""))
+
+        let list = try #require(event.parseStandardList())
+        #expect(list.publicItems == [
+            .relay("wss://both.example.com"),
+            .relay("wss://read.example.com", marker: "read"),
+            .relay("wss://write.example.com", marker: "write")
+        ])
+        #expect(try CoreNostr.createList(list, keyPair: keyPair).tags == tags)
+    }
+
+    @Test("A relay with an empty marker is a relay for both uses")
+    func testEmptyRelayMarker() {
+        #expect(ListItem(fromTag: ["r", "wss://relay.example.com", ""]) == .relay("wss://relay.example.com"))
+        #expect(ListItem.relay("wss://relay.example.com").toTag() == ["r", "wss://relay.example.com"])
+        #expect(ListItem.relay("wss://relay.example.com", marker: "read").toTag() == ["r", "wss://relay.example.com", "read"])
+    }
+
+    @Test("Relays of the kinds that list them in relay tags are written without a marker", arguments: [10006, 10007, 10050, 30002])
+    func testRelayTagKinds(kind: Int) {
+        #expect(ListItem.relay("wss://relay.example.com", marker: "read").toTag(inListOfKind: kind) == ["relay", "wss://relay.example.com"])
+        #expect(ListItem(fromTag: ["relay", "wss://relay.example.com"]) == .relay("wss://relay.example.com"))
+    }
+
+    // MARK: - Reading a list and writing it back
+
+    @Test("A standard list written back from what was read has each tag once")
+    func testStandardListRoundTrip() throws {
+        let tags = [
+            ["p", String(repeating: "ab", count: 32)],
+            ["word", "spam"],
+            ["t", "nsfw"],
+            ["e", String(repeating: "cd", count: 32), "wss://relay.example.com"],
+            ["client", "Some Client"],
+            ["alt", "Mute list"]
+        ]
+        let event = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.muteList.rawValue, tags: tags, content: ""))
+
+        let list = try #require(event.parseStandardList())
+        #expect(list.publicItems.count == tags.count)
+        #expect(list.publicItems.contains(.custom(tag: "word", values: ["spam"])))
+        #expect(list.metadata.isEmpty)
+
+        let written = try CoreNostr.createList(list, keyPair: keyPair)
+        #expect(written.tags == tags)
+    }
+
+    @Test("Search and DM relay lists come back with relay tags, once each", arguments: [EventKind.searchRelays, .dmRelays, .blockedRelays])
+    func testRelayTagListRoundTrip(kind: EventKind) throws {
+        let tags = [["relay", "wss://one.example.com"], ["relay", "wss://two.example.com"]]
+        let event = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: kind.rawValue, tags: tags, content: ""))
+
+        let list = try #require(event.parseStandardList())
+        #expect(list.publicItems == [.relay("wss://one.example.com"), .relay("wss://two.example.com")])
+        #expect(try CoreNostr.createList(list, keyPair: keyPair).tags == tags)
+    }
+
+    @Test("A set written back from what was read has each tag once, its picture included")
+    func testParameterizedListRoundTrip() throws {
+        let tags = [
+            ["d", "favourites"],
+            ["title", "Favourites"],
+            ["description", "People worth reading"],
+            ["p", String(repeating: "ab", count: 32), "wss://relay.example.com", "alice"],
+            ["p", String(repeating: "cd", count: 32)],
+            ["custom", "one", "two"],
+            ["image", "https://example.com/picture.jpg"]
+        ]
+        let event = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.followSets.rawValue, tags: tags, content: ""))
+
+        let list = try #require(event.parseParameterizedList())
+        #expect(list.identifier == "favourites")
+        #expect(list.title == "Favourites")
+        #expect(list.description == "People worth reading")
+        #expect(list.publicItems == [
+            .publicKey(String(repeating: "ab", count: 32), relay: "wss://relay.example.com", petname: "alice"),
+            .publicKey(String(repeating: "cd", count: 32)),
+            .custom(tag: "custom", values: ["one", "two"])
+        ])
+        #expect(list.metadata == [["image", "https://example.com/picture.jpg"]])
+
+        #expect(try CoreNostr.createParameterizedList(list, keyPair: keyPair).tags == tags)
+    }
+
+    @Test("A tag without a value is kept as metadata, not lost and not doubled")
+    func testValuelessTags() throws {
+        let tags = [["p", String(repeating: "ab", count: 32)], ["-"]]
+        let event = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: EventKind.muteList.rawValue, tags: tags, content: ""))
+
+        let list = try #require(event.parseStandardList())
+        #expect(list.publicItems == [.publicKey(String(repeating: "ab", count: 32))])
+        #expect(list.metadata == [["-"]])
+        #expect(try CoreNostr.createList(list, keyPair: keyPair).tags == tags)
+    }
+
+    // MARK: - Private items
+
+    @Test("Private items are encrypted to the owner with NIP-44 and read back")
+    func testPrivateItemsAreNIP44() throws {
+        let event = try CoreNostr.createMuteList(
+            publicKeys: [String(repeating: "ab", count: 32)],
+            events: [String(repeating: "cd", count: 32)],
+            hashtags: ["private"],
+            keyPair: keyPair,
+            encrypted: true
+        )
+
+        #expect(event.tags.isEmpty)
+        #expect(!event.content.contains("?iv="))
+        #expect(throws: Never.self) {
+            try NIP44.decrypt(payload: event.content, recipientPrivateKey: keyPair.privateKey, senderPublicKey: keyPair.publicKey)
+        }
+
+        let list = try #require(event.parseStandardList())
+        #expect(try list.privateItems(keyPair: keyPair) == [
+            .publicKey(String(repeating: "ab", count: 32)),
+            .event(String(repeating: "cd", count: 32)),
+            .hashtag("private")
+        ])
+    }
+
+    @Test("Private bookmarks are NIP-44 as well")
+    func testPrivateBookmarks() throws {
+        let event = try CoreNostr.createBookmarkList(
+            events: [String(repeating: "cd", count: 32)],
+            relays: ["https://example.com/article"],
+            keyPair: keyPair,
+            encrypted: true
+        )
+
+        #expect(!event.content.contains("?iv="))
+        let list = try #require(event.parseStandardList())
+        #expect(try list.privateItems(keyPair: keyPair) == [
+            .event(String(repeating: "cd", count: 32)),
+            .relay("https://example.com/article")
+        ])
+    }
+
+    @Test("Private items written with NIP-04 by an older client are still read")
+    func testLegacyPrivateItems() throws {
+        let tags = [["p", String(repeating: "ab", count: 32)], ["word", "spam"]]
+        let json = String(decoding: try JSONEncoder().encode(tags), as: UTF8.self)
+        let legacy = try NostrCrypto.encryptMessage(json, with: try keyPair.getSharedSecret(with: keyPair.publicKey))
+        #expect(legacy.contains("?iv="))
+
+        #expect(try NIP51.decryptPrivateItems(from: legacy, keyPair: keyPair) == tags)
+
+        let list = StandardList(kind: .muteList, encryptedContent: legacy)
+        #expect(try list.privateItems(keyPair: keyPair) == [
+            .publicKey(String(repeating: "ab", count: 32)),
+            .custom(tag: "word", values: ["spam"])
+        ])
+    }
+
+    @Test("The key-pair and the signer forms of private items read each other")
+    func testPrivateItemsAcrossForms() async throws {
+        let tags = [["p", String(repeating: "ab", count: 32)], ["t", "quiet"]]
+        let signer = KeyPairSigner(keyPair)
+
+        let withKeyPair = try NIP51.encryptPrivateItems(tags, keyPair: keyPair)
+        #expect(try await NIP51.decryptPrivateItems(from: withKeyPair, signer: signer) == tags)
+
+        let withSigner = try await NIP51.encryptPrivateItems(tags, signer: signer)
+        #expect(try NIP51.decryptPrivateItems(from: withSigner, keyPair: keyPair) == tags)
+    }
+
+    @Test("A list without a private part has no private items, and another key reads none")
+    func testNoPrivateItems() throws {
+        #expect(try StandardList(kind: .muteList).privateItems(keyPair: keyPair).isEmpty)
+        #expect(try NIP51.encryptPrivateItems([], keyPair: keyPair).isEmpty)
+        #expect(try NIP51.decryptPrivateItems(from: "", keyPair: keyPair).isEmpty)
+
+        let other = try KeyPair(privateKey: "0000000000000000000000000000000000000000000000000000000000000002")
+        let content = try NIP51.encryptPrivateItems([["p", String(repeating: "ab", count: 32)]], keyPair: keyPair)
+        #expect(throws: (any Error).self) {
+            try NIP51.decryptPrivateItems(from: content, keyPair: other)
+        }
+        #expect(throws: (any Error).self) {
+            try NIP51.decryptPrivateItems(from: "not a ciphertext", keyPair: keyPair)
+        }
+    }
 }

@@ -82,7 +82,7 @@ public enum Blossom {
     ) -> UnsignedEvent {
         var tags: [[String]] = [["t", action.rawValue]]
         tags.append(contentsOf: sha256.map { ["x", $0.lowercased()] })
-        tags.append(["expiration", String(Int64(expiration.timeIntervalSince1970))])
+        tags.append(["expiration", String(expiration.unixSeconds)])
         return UnsignedEvent(kind: EventKind.blossomAuthorization, content: description, tags: tags, createdAt: createdAt)
     }
 

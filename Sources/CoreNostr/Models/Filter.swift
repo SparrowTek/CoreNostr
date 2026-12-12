@@ -88,8 +88,8 @@ public struct Filter: Codable, Sendable {
         self.ids = ids
         self.authors = authors
         self.kinds = kinds
-        self.since = since.map { Int64($0.timeIntervalSince1970) }
-        self.until = until.map { Int64($0.timeIntervalSince1970) }
+        self.since = since?.unixSeconds
+        self.until = until?.unixSeconds
         self.limit = limit
         self.e = e
         self.p = p

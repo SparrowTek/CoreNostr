@@ -143,6 +143,10 @@ public struct ProofOfWork: Sendable {
                 let hashRate = elapsed > 0 ? Double(hashCount) / elapsed : 0
                 progressHandler(nonce, hashRate)
             }
+
+            // Mining is a long computation on a thread it shares with every other
+            // task: after each batch the others get a turn (a timeout among them).
+            await Task.yield()
         }
         
         throw PoWError.nonceOverflow

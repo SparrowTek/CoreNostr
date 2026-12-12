@@ -139,15 +139,25 @@ struct NIP23Tests {
         )
         
         let event = try CoreNostr.createLongFormContent(article, keyPair: keyPair)
+        let references = article.references
+        #expect(references.count == 3)
         
-        // Should create reference tags
-        let eTags = event.tags.filter { $0.count >= 2 && $0[0] == "e" }
-        let pTags = event.tags.filter { $0.count >= 2 && $0[0] == "p" }
-        let aTags = event.tags.filter { $0.count >= 2 && $0[0] == "a" }
+        // NIP-27: what the text cites is tagged `q`, and whoever it names `p`. No `e`
+        // or `a` tag: those would make the article a reply to what it merely cites.
+        let quoted = event.tags.filter { $0.count >= 2 && $0[0] == "q" }.map { $0[1] }
+        let notified = event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1] }
         
-        #expect(eTags.count == 1)
-        #expect(pTags.count == 1)
-        #expect(aTags.count == 1)
+        guard case .event(let eventID, _, _) = references[0].type,
+              case .profile(let profile, _) = references[1].type,
+              case .address(let identifier, let author, let kind, _) = references[2].type else {
+            Issue.record("The three references are an event, a profile and an address")
+            return
+        }
+        #expect(quoted == [eventID, "\(kind):\(author):\(identifier)"])
+        #expect(notified.contains(profile))
+        #expect(notified.contains(author))
+        #expect(Set(notified).count == notified.count)
+        #expect(!event.tags.contains { $0.first == "e" || $0.first == "a" })
     }
     
     @Test("Update article")
@@ -297,15 +307,16 @@ struct NIP23Tests {
         #expect(wrongKindEvent.parseLongFormContent() == nil)
         #expect(!wrongKindEvent.isLongForm)
         
-        // Missing required tags
-        let missingTagsEvent = NostrEvent(
+        // A text note that calls itself an article in its tags is no article either
+        let dressedUp = NostrEvent(
             pubkey: keyPair.publicKey,
-            kind: EventKind.longFormContent.rawValue,
-            tags: [["d", "identifier"]], // Missing title
-            content: "Content"
+            kind: EventKind.textNote.rawValue,
+            tags: [["d", "identifier"], ["title", "Title"]],
+            content: "Not an article"
         )
         
-        #expect(missingTagsEvent.parseLongFormContent() == nil)
+        #expect(dressedUp.parseLongFormContent() == nil)
+        #expect(dressedUp.getArticleMetadata() == nil)
     }
     
     @Test("Hashtag handling")
@@ -327,5 +338,281 @@ struct NIP23Tests {
         #expect(tTags.contains("lightning"))
         #expect(!tTags.contains("#nostr"))
         #expect(!tTags.contains("#lightning"))
+    }
+    
+    // MARK: - What NIP-23 leaves optional
+    
+    @Test("An article without a title is an article")
+    func articleWithoutTitle() throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.longFormContent.rawValue,
+            tags: [["d", "untitled"]],
+            content: "Only text."
+        )
+        
+        let article = try #require(event.parseLongFormContent())
+        #expect(article.identifier == "untitled")
+        #expect(article.title == nil)
+        #expect(article.summary == nil)
+        #expect(article.image == nil)
+        #expect(article.publishedAt == nil)
+        #expect(article.hashtags.isEmpty)
+        #expect(article.customTags.isEmpty)
+        #expect(article.toTags() == [["d", "untitled"]])
+        
+        let metadata = try #require(event.getArticleMetadata())
+        #expect(metadata.title == nil)
+        #expect(metadata.coordinate == "30023:\(keyPair.publicKey):untitled")
+    }
+    
+    @Test("An article without a d tag is the one with the empty identifier")
+    func articleWithoutIdentifier() throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.longFormDraft.rawValue,
+            tags: [["title", "Notes"]],
+            content: "…"
+        )
+        
+        let article = try #require(event.parseLongFormContent())
+        #expect(article.identifier.isEmpty)
+        #expect(article.title == "Notes")
+        #expect(article.isDraft)
+        #expect(event.getArticleMetadata()?.coordinate == "30024:\(keyPair.publicKey):")
+    }
+    
+    @Test("Empty values say nothing, and a date that is no number is not a date")
+    func emptyAndOddValues() throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.longFormContent.rawValue,
+            tags: [
+                ["d", "odd"],
+                ["title", ""],
+                ["title", "The second title is the first that says something"],
+                ["summary"],
+                ["published_at", "last Tuesday"],
+                ["published_at", "1296962229"]
+            ],
+            content: "…"
+        )
+        
+        let article = try #require(event.parseLongFormContent())
+        #expect(article.title == "The second title is the first that says something")
+        #expect(article.summary == nil)
+        #expect(article.publishedAt == Date(timeIntervalSince1970: 1_296_962_229))
+        // What was not understood is kept, not thrown away.
+        #expect(article.customTags == [["title", ""], ["summary"], ["published_at", "last Tuesday"]])
+    }
+    
+    @Test("A date that cannot be written in seconds leaves the article without one")
+    func unrepresentableDate() {
+        let article = LongFormContent(identifier: "when", content: "…", publishedAt: Date(timeIntervalSince1970: .infinity))
+        
+        #expect(article.toTags() == [["d", "when"]])
+    }
+    
+    // MARK: - Publishing again
+    
+    @Test("NIP-23's own example reads, and written back has every tag once")
+    func specExampleRoundTrip() throws {
+        let tags = [
+            ["d", "lorem-ipsum"],
+            ["title", "Lorem Ipsum"],
+            ["published_at", "1296962229"],
+            ["t", "placeholder"],
+            ["e", "b3e392b11f5d4f28321cedd09303a748acfd0487aea5a7450b3481c60b6e4f87", "wss://relay.example.com"],
+            ["a", "30023:a695f6b60119d9521934a691347d9f78e8770b56da16bb255ee286ddf9fda919:ipsum", "wss://relay.nostr.org"]
+        ]
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: 30023,
+            tags: tags,
+            content: "Lorem [ipsum][nostr:nevent1qqst8cujky046negxgwwm5ynqwn53t8aqjr6afd8g59nfqwxpdhylpcpzamhxue69uhhyetvv9ujuetcv9khqmr99e3k7mg8arnc9] dolor sit amet.\n\nRead more at nostr:naddr1qqzkjurnw4ksz9thwden5te0wfjkccte9ehx7um5wghx7un8qgs2d90kkcq3nk2jry62dyf50k0h36rhpdtd594my40w9pkal876jxgrqsqqqa28pccpzu."
+        )
+        
+        let article = try #require(event.parseLongFormContent())
+        #expect(article.identifier == "lorem-ipsum")
+        #expect(article.title == "Lorem Ipsum")
+        #expect(article.publishedAt == Date(timeIntervalSince1970: 1_296_962_229))
+        #expect(article.hashtags == ["placeholder"])
+        #expect(article.references.count == 2)
+        #expect(article.customTags == Array(tags.suffix(2)))
+        
+        // Both citations are tagged already: nothing is added, nothing is lost.
+        #expect(article.toTags() == tags)
+    }
+    
+    @Test("Changing an article keeps the tags this type has no property for")
+    func editKeepsUnknownTags() throws {
+        let original = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: 30023,
+            tags: [
+                ["d", "on-relays"],
+                ["title", "On relays"],
+                ["client", "Some Editor"],
+                ["zap", String(repeating: "ab", count: 32), "wss://relay.example.com", "1"],
+                ["t", "nostr"],
+                ["alt", "An article about relays"]
+            ],
+            content: "First version."
+        )
+        
+        var article = try #require(original.parseLongFormContent())
+        article.content = "Second version."
+        article.title = "On relays, again"
+        let republished = try CoreNostr.createLongFormContent(article, keyPair: keyPair)
+        
+        #expect(republished.content == "Second version.")
+        #expect(republished.tags == [
+            ["d", "on-relays"],
+            ["title", "On relays, again"],
+            ["t", "nostr"],
+            ["client", "Some Editor"],
+            ["zap", String(repeating: "ab", count: 32), "wss://relay.example.com", "1"],
+            ["alt", "An article about relays"]
+        ])
+    }
+    
+    @Test("A published draft is the same article, with its tags and a date")
+    func publishedDraftKeepsTags() throws {
+        let draft = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: 30024,
+            tags: [["d", "wip"], ["title", "Work in progress"], ["client", "Some Editor"], ["t", "draft"]],
+            content: "Nearly there."
+        )
+        let article = try #require(draft.parseLongFormContent())
+        #expect(article.isDraft)
+        
+        let published = try CoreNostr.publishDraft(article, keyPair: keyPair)
+        
+        #expect(published.kind == 30023)
+        #expect(published.identifier == "wip")
+        #expect(published.tags.contains(["client", "Some Editor"]))
+        #expect(published.tags.contains(["t", "draft"]))
+        #expect(published.parseLongFormContent()?.publishedAt != nil)
+        
+        // A draft that already names its date keeps it.
+        var dated = article
+        dated.publishedAt = Date(timeIntervalSince1970: 1_296_962_229)
+        #expect(try CoreNostr.publishDraft(dated, keyPair: keyPair).tags.contains(["published_at", "1296962229"]))
+    }
+    
+    // MARK: - Citations
+    
+    @Test("A cited event's author goes in the author's place, not the relay's")
+    func citedEventWithoutRelay() throws {
+        let id = String(repeating: "cd", count: 32)
+        let author = String(repeating: "ab", count: 32)
+        let nevent = try Bech32Entity.nevent(NEvent(eventId: id, relays: nil, author: author, kind: nil)).encoded
+        
+        let article = LongFormContent(identifier: "cites", content: "See nostr:\(nevent).")
+        
+        #expect(article.toTags() == [["d", "cites"], ["q", id, "", author], ["p", author]])
+    }
+    
+    @Test("What is cited twice is tagged once, and so is who is named twice")
+    func citationsOnce() throws {
+        let author = String(repeating: "ab", count: 32)
+        let npub = try Bech32Entity.npub(author).encoded
+        let first = try Bech32Entity.nevent(NEvent(eventId: String(repeating: "cd", count: 32), relays: ["wss://relay.example.com"], author: author, kind: nil)).encoded
+        let second = try Bech32Entity.nevent(NEvent(eventId: String(repeating: "ef", count: 32), relays: nil, author: author, kind: nil)).encoded
+        
+        let article = LongFormContent(
+            identifier: "twice",
+            content: "nostr:\(first) and again nostr:\(first), then nostr:\(second), by nostr:\(npub) — nostr:\(npub)."
+        )
+        
+        #expect(article.toTags() == [
+            ["d", "twice"],
+            ["q", String(repeating: "cd", count: 32), "wss://relay.example.com", author],
+            ["p", author],
+            ["q", String(repeating: "ef", count: 32), "", author]
+        ])
+    }
+    
+    @Test("A citation added to an article is tagged; the ones it had are left alone")
+    func newCitationInAnOldArticle() throws {
+        let known = String(repeating: "cd", count: 32)
+        let new = String(repeating: "ef", count: 32)
+        let knownLink = try Bech32Entity.note(known).encoded
+        let newLink = try Bech32Entity.note(new).encoded
+        let original = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: 30023,
+            tags: [["d", "grows"], ["e", known, "wss://relay.example.com"]],
+            content: "nostr:\(knownLink)"
+        )
+        
+        var article = try #require(original.parseLongFormContent())
+        article.content += " and nostr:\(newLink)"
+        
+        #expect(article.toTags() == [["d", "grows"], ["q", new], ["e", known, "wss://relay.example.com"]])
+    }
+    
+    // MARK: - Topics
+    
+    @Test("Topics are written in lower case, each once")
+    func topicsNormalised() {
+        let article = LongFormContent(identifier: "topics", content: "…", hashtags: ["Nostr", "#nostr", "NOSTR", "#", "", "Bitcoin"])
+        
+        #expect(article.toTags() == [["d", "topics"], ["t", "nostr"], ["t", "bitcoin"]])
+    }
+    
+    // MARK: - For a signer
+    
+    @Test("The article as a template is what the key pair would sign")
+    func templateForSigner() async throws {
+        let article = LongFormContent(identifier: "signed-elsewhere", title: "Signed elsewhere", content: "Text.", hashtags: ["nostr"], isDraft: true)
+        let moment = Date(timeIntervalSince1970: 1_700_000_000)
+        
+        let template = article.template(createdAt: moment)
+        #expect(template.kind == 30024)
+        #expect(template.content == "Text.")
+        #expect(template.tags == article.toTags())
+        #expect(template.created_at == 1_700_000_000)
+        
+        let signed = try await KeyPairSigner(keyPair).signChecked(template)
+        #expect(signed.pubkey == keyPair.publicKey)
+        #expect(try CoreNostr.verifyEvent(signed))
+        #expect(signed.parseLongFormContent() == article)
+    }
+    
+    // MARK: - Filters
+    
+    @Test("The filter asks relays for the identifiers and topics it is given")
+    func filterSendsTagConditions() throws {
+        let filter = Filter.longFormContent(identifiers: ["lorem-ipsum"], hashtags: ["#Nostr", "bitcoin"])
+        
+        #expect(filter.tags == ["d": ["lorem-ipsum"], "t": ["nostr", "bitcoin"]])
+        #expect(Filter.longFormContent(authors: ["author"]).tags == nil)
+        
+        let json = try #require(String(data: try JSONEncoder().encode(filter), encoding: .utf8))
+        #expect(json.contains(##""#d":["lorem-ipsum"]"##))
+        #expect(json.contains(##""#t":["nostr","bitcoin"]"##))
+    }
+    
+    @Test("The filter for one article names it")
+    func filterForOneArticle() {
+        let filter = Filter.article(identifier: "lorem-ipsum", author: keyPair.publicKey)
+        
+        #expect(filter.kinds == [30023])
+        #expect(filter.authors == [keyPair.publicKey])
+        #expect(filter.tags == ["d": ["lorem-ipsum"]])
+        
+        let mine = NostrEvent(pubkey: keyPair.publicKey, kind: 30023, tags: [["d", "lorem-ipsum"]], content: "")
+        let other = NostrEvent(pubkey: keyPair.publicKey, kind: 30023, tags: [["d", "dolor"]], content: "")
+        #expect(filter.matches(mine))
+        #expect(!filter.matches(other))
+        
+        #expect(Filter.article(identifier: "wip", author: keyPair.publicKey, kind: .longFormDraft).kinds == [30024])
+    }
+    
+    @Test("Articles by topic are asked for by topic")
+    func discoveryByHashtag() {
+        #expect(ArticleDiscovery.byHashtag("#Nostr").tags == ["t": ["nostr"]])
     }
 }

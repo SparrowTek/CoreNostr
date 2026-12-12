@@ -202,6 +202,48 @@ struct NIP18Tests {
         #expect(nevent.kind == 1)
     }
 
+    @Test("An addressable event is quoted by its address, which names no author beside it")
+    func quoteTagOfAnAddressableEvent() throws {
+        let article = try signed(alice, kind: 30023, tags: [["d", "on-relays"]])
+        let address = "30023:\(alice.publicKey):on-relays"
+
+        #expect(NIP18.quoteTag(for: article, relayHint: relay) == ["q", address, relay])
+        #expect(NIP18.quoteTag(for: article) == ["q", address])
+
+        // A note that carries the tag quotes the address, and no event id.
+        let quoting = try signed(bob, kind: 1, tags: [NIP18.quoteTag(for: article)])
+        #expect(quoting.quotedCoordinates == [address])
+        #expect(quoting.quotedEventIDs.isEmpty)
+    }
+
+    @Test("The quote reference of an addressable event is its naddr, which outlives an edit")
+    func quoteReferenceOfAnAddressableEvent() throws {
+        let article = try signed(alice, kind: 30023, tags: [["d", "on-relays"]], content: "first")
+        let edited = try signed(alice, kind: 30023, tags: [["d", "on-relays"]], content: "second")
+        let reference = try #require(NIP18.quoteReference(for: article, relayHints: [relay]))
+
+        #expect(reference.hasPrefix("nostr:naddr1"))
+        #expect(reference == NIP18.quoteReference(for: edited, relayHints: [relay]))
+        guard case .naddr(let naddr) = try Bech32Entity(from: String(reference.dropFirst("nostr:".count))) else {
+            Issue.record("not an naddr")
+            return
+        }
+        #expect(naddr.identifier == "on-relays")
+        #expect(naddr.pubkey == alice.publicKey)
+        #expect(naddr.kind == 30023)
+        #expect(naddr.relays == [relay])
+    }
+
+    @Test("A replaceable event that is not addressable is quoted by id, like a note")
+    func quoteOfAReplaceableEvent() throws {
+        let profile = try signed(alice, kind: 0, content: "{}")
+
+        let reference = try #require(NIP18.quoteReference(for: profile))
+
+        #expect(NIP18.quoteTag(for: profile) == ["q", profile.id, "", alice.publicKey])
+        #expect(reference.hasPrefix("nostr:nevent1"))
+    }
+
     @Test("Quoted events are read from q tags and from references in the content, once each")
     func quotedEventIDs() throws {
         let first = try signed(alice, kind: 1, content: "first")

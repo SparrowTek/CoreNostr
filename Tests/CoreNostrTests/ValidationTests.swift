@@ -257,6 +257,21 @@ struct ValidationTests {
             try Validation.validateRelayURL("https://example.com")
         }
     }
+
+    @Test("A relay URL names a host", arguments: ["wss://", "ws://", "wss:", "wss:relay.example.com", "wss:///path", "wss://?x=1", "wss://:443"])
+    func relayURLWithoutHost(url: String) {
+        #expect(!Validation.isValidRelayURL(url))
+        #expect(throws: NostrError.self) {
+            try Validation.validateRelayURL(url)
+        }
+    }
+
+    @Test("The scheme of a relay URL may be written in any case, and the host may be an address", arguments: [
+        "WSS://relay.example.com", "wss://127.0.0.1:7777", "ws://[::1]:7777", "wss://relay.example.com:443/sub/path?x=1"
+    ])
+    func relayURLForms(url: String) {
+        #expect(Validation.isValidRelayURL(url))
+    }
     
     // MARK: - Event Validation Tests
     
@@ -417,7 +432,7 @@ struct ValidationTests {
     }
     
     @Test("FilterBuilder time filtering")
-    func testFilterBuilderTimeFiltering() {
+    func testFilterBuilderTimeFiltering() throws {
         let now = Date()
         let yesterday = now.addingTimeInterval(-86400)
         let tomorrow = now.addingTimeInterval(86400)
@@ -434,8 +449,8 @@ struct ValidationTests {
             .lastHours(24)
             .build()
         
-        #expect(recentFilter.since != nil)
-        let timeDiff = Date().timeIntervalSince1970 - Double(recentFilter.since!)
+        let since = try #require(recentFilter.since)
+        let timeDiff = Date().timeIntervalSince1970 - Double(since)
         #expect(timeDiff < 86401 && timeDiff > 86399) // Allow 1 second tolerance
     }
     

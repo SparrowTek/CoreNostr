@@ -21,29 +21,29 @@ enum PBKDF2 {
             throw NostrError.cryptographyError(operation: .keyDerivation, reason: "Iterations must be positive")
         }
         
-        guard keyLength > 0 else {
-            throw NostrError.cryptographyError(operation: .keyDerivation, reason: "Key length must be positive")
+        let hashLen = 64 // SHA512 output length
+        
+        // RFC 8018: the block counter is four bytes, so that is all the key there can be.
+        guard keyLength > 0, keyLength <= Int(UInt32.max) * hashLen else {
+            throw NostrError.cryptographyError(operation: .keyDerivation, reason: "Key length must be positive and at most (2^32 - 1) × 64 bytes")
         }
         
-        let hashLen = 64 // SHA512 output length
         let blocks = (keyLength + hashLen - 1) / hashLen
+        let key = SymmetricKey(data: password)
         var derivedKey = Data()
         
         for blockIndex in 1...blocks {
-            var block = Data()
-            
             // First iteration: HMAC(password, salt || Int32BE(i))
             var saltWithIndex = salt
             withUnsafeBytes(of: UInt32(blockIndex).bigEndian) { bytes in
                 saltWithIndex.append(contentsOf: bytes)
             }
             
-            let key = SymmetricKey(data: password)
             var u = Data(HMAC<SHA512>.authenticationCode(for: saltWithIndex, using: key))
-            block = u
+            var block = u
             
-            // Remaining iterations
-            for _ in 2...iterations {
+            // Remaining iterations: none when there is to be only one
+            for _ in 1..<iterations {
                 u = Data(HMAC<SHA512>.authenticationCode(for: u, using: key))
                 
                 // XOR with previous result

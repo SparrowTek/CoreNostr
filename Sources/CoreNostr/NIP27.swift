@@ -66,15 +66,31 @@ public struct NostrReference: Sendable, Equatable {
     }
     
     /// Create appropriate tags for this reference
+    ///
+    /// A profile becomes a `p` tag. An event or an address becomes a `q` tag (NIP-18,
+    /// NIP-10: `["q", <id or address>, <relay>, <pubkey>]`) — not an `e` tag, which would
+    /// make the note a reply to what it merely cites — followed by a `p` tag for the
+    /// author where the reference names one, so that the author hears of it.
     public func toTags() -> [[String]] {
         switch type {
-        case .profile(let pubkey, _):
-            return [["p", pubkey]]
-        case .event(let id, _, _):
-            return [["e", id]]
-        case .address(let identifier, let pubkey, let kind, _):
-            return [["a", "\(kind):\(pubkey):\(identifier)"]]
+        case .profile(let pubkey, let relays):
+            return [relays.first.map { ["p", pubkey, $0] } ?? ["p", pubkey]]
+        case .event(let id, let relays, let author):
+            return Self.quoteTags(citing: id, relay: relays.first, author: author)
+        case .address(let identifier, let pubkey, let kind, let relays):
+            // An address names its author itself, so the tag has no pubkey entry.
+            let coordinate = "\(kind):\(pubkey):\(identifier)"
+            return [relays.first.map { ["q", coordinate, $0] } ?? ["q", coordinate], ["p", pubkey]]
         }
+    }
+
+    /// The `q` tag for an event cited by id, and the `p` tag for its author if known.
+    fileprivate static func quoteTags(citing id: String, relay: String?, author: String?) -> [[String]] {
+        var tag = ["q", id, relay ?? "", author ?? ""]
+        while tag.last?.isEmpty == true {
+            tag.removeLast()
+        }
+        return [tag] + (author.map { [["p", $0]] } ?? [])
     }
 }
 
@@ -140,9 +156,13 @@ public struct NostrTextProcessor: Sendable {
     }
     
     /// Create tags from all references in text
+    ///
+    /// Each profile, event and address is tagged once, however often the text names it.
     public static func createTags(from text: String) -> [[String]] {
-        let references = findReferences(in: text)
-        return references.flatMap { $0.reference.toTags() }
+        var seen: Set<[String]> = []
+        return findReferences(in: text)
+            .flatMap { $0.reference.toTags() }
+            .filter { seen.insert(Array($0.prefix(2))).inserted }
     }
 }
 
@@ -213,8 +233,8 @@ public struct MentionBuilder {
             content += " \(uri)"
         }
         
-        // Add e tag
-        tags.append(["e", event.eventId])
+        // Add q tag (a citation, not a reply), and a p tag for the author if known
+        tags.append(contentsOf: NostrReference.quoteTags(citing: event.eventId, relay: event.relays?.first, author: event.author))
     }
     
     /// Build the final content and tags

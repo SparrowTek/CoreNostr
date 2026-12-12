@@ -145,14 +145,15 @@ extension CoreNostr {
         )
         
         let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         
-        do {
-            let filterData = try encoder.encode(filter)
-            let filterJSON = String(data: filterData, encoding: .utf8) ?? "{}"
-            return "[\"REQ\",\"\(subscriptionId)\",\(filterJSON)]"
-        } catch {
-            return "[\"REQ\",\"\(subscriptionId)\",{}]"
+        // The id is written as JSON like everything else: a quote or a backslash in
+        // it is escaped, not left to end the string and rewrite the message.
+        guard let id = try? encoder.encode(subscriptionId), let filterJSON = try? encoder.encode(filter) else {
+            // Neither can fail to encode. Should that ever change, ask for nothing —
+            // an empty filter would ask the relay for everything it has.
+            return #"["REQ","search",{"limit":0}]"#
         }
+        return "[\"REQ\",\(String(decoding: id, as: UTF8.self)),\(String(decoding: filterJSON, as: UTF8.self))]"
     }
 }

@@ -137,7 +137,7 @@ public struct FilterBuilder: Sendable {
     /// - Returns: The builder for chaining
     public func since(_ date: Date) -> FilterBuilder {
         var builder = self
-        builder.filter.since = Int64(date.timeIntervalSince1970)
+        builder.filter.since = date.unixSeconds
         return builder
     }
     
@@ -146,7 +146,7 @@ public struct FilterBuilder: Sendable {
     /// - Returns: The builder for chaining
     public func until(_ date: Date) -> FilterBuilder {
         var builder = self
-        builder.filter.until = Int64(date.timeIntervalSince1970)
+        builder.filter.until = date.unixSeconds
         return builder
     }
     

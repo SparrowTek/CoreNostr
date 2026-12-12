@@ -67,14 +67,13 @@ actor StubRelayIO: RelayIOProtocol {
     let eventJson = "[\"EVENT\",\"sub1\",{\"id\":\"abc123\",\"pubkey\":\"def456\",\"created_at\":1234567890,\"kind\":1,\"tags\":[],\"content\":\"Hello\",\"sig\":\"signature123\"}]"
     let stubIO = StubRelayIO(jsonToEmit: eventJson)
     let relay = await RelayConnection(io: stubIO)
-    try await relay.connect(to: URL(string: "wss://example.com")!)
+    try await relay.connect(to: #require(URL(string: "wss://example.com")))
     
     var received: RelayMessage?
     var iterator = relay.messages.makeAsyncIterator()
     received = await iterator.next()
     
-    #expect(received != nil)
-    if case .event(let subId, let event) = received! {
+    if case .event(let subId, let event) = try #require(received) {
         #expect(subId == "sub1")
         #expect(event.content == "Hello")
     } else {
@@ -87,7 +86,7 @@ actor StubRelayIO: RelayIOProtocol {
     let stubIO = StubRelayIO(jsonToEmit: "[\"NOTICE\",\"hi\"]")
     let relay = RelayConnection(io: stubIO)
     relay.autoReconnect = false
-    try await relay.connect(to: URL(string: "wss://example.com")!)
+    try await relay.connect(to: #require(URL(string: "wss://example.com")))
     
     // Simulate error without reconnect
     await stubIO.triggerError()
@@ -103,7 +102,7 @@ actor StubRelayIO: RelayIOProtocol {
     relay.autoReconnect = true
     relay.sendMinInterval = 0.0
     relay.maxSendQueueSize = 10
-    try await relay.connect(to: URL(string: "wss://example.com")!)
+    try await relay.connect(to: #require(URL(string: "wss://example.com")))
     
     await stubIO.triggerError(scheduleReconnectAfter: 0.02)
     // Poll for connecting then connected
@@ -126,7 +125,7 @@ actor StubRelayIO: RelayIOProtocol {
     relay.autoReconnect = false
     relay.sendMinInterval = 0.01
     relay.maxSendQueueSize = 5
-    try await relay.connect(to: URL(string: "wss://example.com")!)
+    try await relay.connect(to: #require(URL(string: "wss://example.com")))
     
     // Enqueue multiple REQ messages rapidly; coalescing drops older duplicates
     let filter = Filter(kinds: [1], limit: 1)

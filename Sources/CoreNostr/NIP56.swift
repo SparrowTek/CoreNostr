@@ -36,7 +36,7 @@ import Foundation
 public enum NIP56 {
     
     /// The event kind for reporting (1984 - reference to Orwell)
-    public static let reportEventKind = 1984
+    public static let reportEventKind = EventKind.report
     
     /// Types of reports as defined in NIP-56
     public enum ReportType: String, CaseIterable, Codable, Sendable {
@@ -292,3 +292,9 @@ extension Filter {
     }
 }
 
+// MARK: - EventKind Constants
+
+extension EventKind {
+    /// NIP-56: report
+    public static let report = 1984
+}

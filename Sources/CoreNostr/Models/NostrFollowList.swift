@@ -89,15 +89,47 @@ public struct FollowEntry: Codable, Hashable, Sendable {
 /// 
 /// let event = followList.createEvent(pubkey: userPubkey)
 /// ```
+///
+/// A kind 3 event is more than its `p` tags for many accounts: clients keep followed
+/// hashtags (`t`) and communities (`a`) in it, and older ones their relays as JSON in
+/// the content. A list read from an event carries all of that (``otherTags``,
+/// ``content``) and writes it back, so that following one more person does not cost
+/// an account the rest. What is not kept are entries of a `p` tag beyond the
+/// petname; ``ReplaceableEventEditor`` changes a published list without touching
+/// anything else.
 public struct NostrFollowList: Codable, Hashable, Sendable {
     /// The list of followed profiles
     public let follows: [FollowEntry]
     
+    /// Every tag of the list that is not a followed profile, as the event has it
+    public let otherTags: [[String]]
+    
+    /// The event's content: empty in NIP-02, the account's relays as JSON in lists
+    /// written by older clients
+    public let content: String
+    
     /// Creates a new follow list.
     ///
-    /// - Parameter follows: Array of follow entries
-    public init(follows: [FollowEntry] = []) {
+    /// - Parameters:
+    ///   - follows: Array of follow entries
+    ///   - otherTags: Tags of the list other than followed profiles
+    ///   - content: The event's content
+    public init(follows: [FollowEntry] = [], otherTags: [[String]] = [], content: String = "") {
         self.follows = follows
+        self.otherTags = otherTags
+        self.content = content
+    }
+    
+    private enum CodingKeys: String, CodingKey {
+        case follows, otherTags, content
+    }
+    
+    /// A list saved before it carried ``otherTags`` and ``content`` reads as one without them.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.follows = try container.decode([FollowEntry].self, forKey: .follows)
+        self.otherTags = try container.decodeIfPresent([[String]].self, forKey: .otherTags) ?? []
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
     }
     
     /// Creates a follow list from a NostrEvent.
@@ -109,8 +141,16 @@ public struct NostrFollowList: Codable, Hashable, Sendable {
             return nil
         }
         
-        let follows = event.tags.compactMap { FollowEntry.from(tag: $0) }
-        return NostrFollowList(follows: follows)
+        var follows: [FollowEntry] = []
+        var otherTags: [[String]] = []
+        for tag in event.tags {
+            if let follow = FollowEntry.from(tag: tag) {
+                follows.append(follow)
+            } else {
+                otherTags.append(tag)
+            }
+        }
+        return NostrFollowList(follows: follows, otherTags: otherTags, content: event.content)
     }
     
     /// Creates a NostrEvent from this follow list.
@@ -120,15 +160,18 @@ public struct NostrFollowList: Codable, Hashable, Sendable {
     ///   - createdAt: Creation timestamp (defaults to current time)
     /// - Returns: An unsigned NostrEvent ready for signing
     public func createEvent(pubkey: PublicKey, createdAt: Date = Date()) -> NostrEvent {
-        let tags = follows.map { $0.toTag() }
-        
-        return NostrEvent(
+        NostrEvent(
             pubkey: pubkey,
             createdAt: createdAt,
             kind: EventKind.followList.rawValue,
-            tags: tags,
-            content: ""
+            tags: follows.map { $0.toTag() } + otherTags,
+            content: content
         )
+    }
+    
+    /// The same list with other follows.
+    private func with(follows: [FollowEntry]) -> NostrFollowList {
+        NostrFollowList(follows: follows, otherTags: otherTags, content: content)
     }
     
     /// Adds a new follow entry to the list.
@@ -139,7 +182,7 @@ public struct NostrFollowList: Codable, Hashable, Sendable {
     /// - Parameter follow: The follow entry to add
     /// - Returns: A new follow list with the added entry
     public func adding(_ follow: FollowEntry) -> NostrFollowList {
-        return NostrFollowList(follows: follows + [follow])
+        with(follows: follows + [follow])
     }
     
     /// Removes a follow entry by public key.
@@ -147,8 +190,7 @@ public struct NostrFollowList: Codable, Hashable, Sendable {
     /// - Parameter pubkey: The public key of the profile to unfollow
     /// - Returns: A new follow list with the entry removed
     public func removing(pubkey: PublicKey) -> NostrFollowList {
-        let filteredFollows = follows.filter { $0.pubkey != pubkey }
-        return NostrFollowList(follows: filteredFollows)
+        with(follows: follows.filter { $0.pubkey != pubkey })
     }
     
     /// Checks if a public key is being followed.
@@ -182,13 +224,9 @@ public struct NostrFollowList: Codable, Hashable, Sendable {
     ///   - petname: The new petname (nil to remove)
     /// - Returns: A new follow list with the updated petname, or the same list if not found
     public func updatingPetname(for pubkey: PublicKey, to petname: String?) -> NostrFollowList {
-        let updatedFollows = follows.map { follow in
-            if follow.pubkey == pubkey {
-                return FollowEntry(pubkey: follow.pubkey, relayURL: follow.relayURL, petname: petname)
-            }
-            return follow
-        }
-        return NostrFollowList(follows: updatedFollows)
+        with(follows: follows.map { follow in
+            follow.pubkey == pubkey ? FollowEntry(pubkey: follow.pubkey, relayURL: follow.relayURL, petname: petname) : follow
+        })
     }
     
     /// Updates the relay URL for an existing follow.
@@ -198,12 +236,8 @@ public struct NostrFollowList: Codable, Hashable, Sendable {
     ///   - relayURL: The new relay URL (nil to remove)
     /// - Returns: A new follow list with the updated relay URL, or the same list if not found
     public func updatingRelayURL(for pubkey: PublicKey, to relayURL: String?) -> NostrFollowList {
-        let updatedFollows = follows.map { follow in
-            if follow.pubkey == pubkey {
-                return FollowEntry(pubkey: follow.pubkey, relayURL: relayURL, petname: follow.petname)
-            }
-            return follow
-        }
-        return NostrFollowList(follows: updatedFollows)
+        with(follows: follows.map { follow in
+            follow.pubkey == pubkey ? FollowEntry(pubkey: follow.pubkey, relayURL: relayURL, petname: follow.petname) : follow
+        })
     }
 }

@@ -10,7 +10,7 @@ struct PropertyTests {
     /// Generates random hex string of specified length
     private func randomHex(length: Int) -> String {
         let chars = "0123456789abcdef"
-        return String((0..<length).map { _ in chars.randomElement()! })
+        return String((0..<length).compactMap { _ in chars.randomElement() })
     }
     
     /// Generates random valid public key
@@ -41,7 +41,7 @@ struct PropertyTests {
         ]
         
         return String((0..<length).compactMap { _ in
-            let range = ranges.randomElement()!
+            guard let range = ranges.randomElement() else { return nil }
             let scalar = UInt32.random(in: range)
             return Unicode.Scalar(scalar).map(Character.init)
         })

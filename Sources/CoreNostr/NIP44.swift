@@ -63,6 +63,9 @@ public enum NIP44 {
     ///   - plaintext: The message to encrypt
     ///   - senderPrivateKey: Sender's private key
     ///   - recipientPublicKey: Recipient's public key
+    ///   - overrideNonce: The 32 bytes to use as the nonce in place of random
+    ///     ones. Only for reproducing the specification's test vectors: a
+    ///     nonce used twice with the same pair of keys gives the messages away.
     /// - Returns: Base64-encoded encrypted payload
     public static func encrypt(
         plaintext: String,

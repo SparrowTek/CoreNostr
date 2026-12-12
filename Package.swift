@@ -21,7 +21,9 @@ let package = Package(
         // releases (0.25.0 did), so stay within one minor line — the pin
         // style its own docs recommend. Raise it deliberately, with a build.
         .package(url: "https://github.com/21-DOT-DEV/swift-secp256k1", .upToNextMinor(from: "0.25.1")),
-        .package(url: "https://github.com/apple/swift-crypto.git", from: "3.4.0"),
+        // 3.x and 4.x both: the package builds and passes its tests against either, and
+        // a package that asks for 4.x (StacksKit does) can then sit in one app with this one.
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.4.0"..<"5.0.0"),
         .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.3.0"),
     ],
     targets: [

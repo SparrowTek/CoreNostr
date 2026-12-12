@@ -208,14 +208,66 @@ struct SecurityTests {
         #expect(sensitiveData.count == originalCount)
     }
     
-    @Test("Secure clear string")
+    @Test("A string can be emptied, which is all that can be done to one")
     func testSecureClearString() {
         var sensitiveString = "sensitive private key"
         
         Security.secureClear(&sensitiveString)
         
-        // String should be empty after clearing
         #expect(sensitiveString.isEmpty)
+    }
+    
+    // MARK: - Redaction
+    
+    @Test("Nothing of a secret survives redaction — not its first characters, not its last")
+    func redactionKeepsNothing() {
+        let key = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        
+        let redacted = Security.redactSecrets(in: "signing with \(key) now")
+        
+        #expect(redacted == "signing with [REDACTED] now")
+        #expect(!redacted.contains(key.prefix(6)))
+        #expect(!redacted.contains(key.suffix(4)))
+    }
+    
+    @Test("Key material is found in every form it travels in", arguments: [
+        ("nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5", "[REDACTED_PRIVATE_KEY]"),
+        ("NSEC1VL029MGPSPEDVA04G90VLTKH6FVH240ZQTV9K0T9AF8935KE9LAQSNLFE5", "[REDACTED_PRIVATE_KEY]"),
+        ("ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p", "[REDACTED_PRIVATE_KEY]"),
+        ("bunker://79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3?relay=wss://relay.example.com&secret=abcdef123", "bunker://[REDACTED]?relay=wss://relay.example.com&secret=[REDACTED]"),
+        ("nostr+walletconnect://b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4?relay=wss%3A%2F%2Frelay.damus.io&secret=71a8c14c1407c113601079c4302dab36460f0ccd0ad506f1f2dc73b5100e4f3c", "nostr+walletconnect://[REDACTED]?relay=wss%3A%2F%2Frelay.damus.io&secret=[REDACTED]"),
+        ("nostrconnect://client?SECRET=hunter2&name=App", "nostrconnect://client?secret=[REDACTED]&name=App"),
+        // 128 hex digits (a signature), and a run no pattern with an upper limit would take
+        (String(repeating: "ab", count: 64), "[REDACTED]"),
+        (String(repeating: "ab", count: 65), "[REDACTED]"),
+        (String(repeating: "AB", count: 32), "[REDACTED]")
+    ])
+    func redactionKnowsTheForms(text: String, redacted: String) {
+        #expect(Security.redactSecrets(in: text) == redacted)
+        #expect(Security.redactSecrets(in: "before \(text) after") == "before \(redacted) after")
+        #expect(!Security.validateNoSecrets("before \(text) after"))
+    }
+    
+    @Test("What is no secret is left as it is", arguments: [
+        "Connection failed",
+        "relay wss://relay.example.com answered CLOSED: rate-limited",
+        "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6",
+        "event 3bf0c63f… of kind 1",
+        String(repeating: "ab", count: 31),
+        "the secret garden",
+        ""
+    ])
+    func redactionLeavesTheRest(text: String) {
+        #expect(Security.redactSecrets(in: text) == text)
+    }
+    
+    @Test("A secret inside a sentence is still a secret")
+    func secretsInsideText() {
+        let key = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        
+        #expect(!Security.validateNoSecrets("the key is \(key), keep it safe"))
+        #expect(!Security.validateNoSecrets("ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhsel"))
+        #expect(Security.validateNoSecrets("the key is under the mat"))
     }
     
     // MARK: - SecureString Tests

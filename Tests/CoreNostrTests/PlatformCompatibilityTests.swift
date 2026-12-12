@@ -149,7 +149,7 @@ struct PlatformCompatibilityTests {
         // Test that SecRandomCopyBytes works on all platforms
         var randomBytes = Data(count: 32)
         let result = randomBytes.withUnsafeMutableBytes { bytes in
-            SecRandomCopyBytes(kSecRandomDefault, 32, bytes.baseAddress!)
+            bytes.baseAddress.map { SecRandomCopyBytes(kSecRandomDefault, bytes.count, $0) } ?? errSecParam
         }
         
         #expect(result == errSecSuccess)
@@ -161,7 +161,7 @@ struct PlatformCompatibilityTests {
     @Test("CryptoKit availability on all platforms")
     func testCryptoKitAvailability() throws {
         // Test basic CryptoKit operations
-        let data = "Test data".data(using: .utf8)!
+        let data = Data("Test data".utf8)
         
         // SHA256
         let hash = CryptoKit.SHA256.hash(data: data)
@@ -173,8 +173,8 @@ struct PlatformCompatibilityTests {
         #expect(Data(hmac).count == 32)
         
         // HKDF
-        let salt = "salt".data(using: .utf8)!
-        let info = "info".data(using: .utf8)!
+        let salt = Data("salt".utf8)
+        let info = Data("info".utf8)
         let prk = HKDF<CryptoKit.SHA256>.extract(
             inputKeyMaterial: SymmetricKey(data: data),
             salt: salt

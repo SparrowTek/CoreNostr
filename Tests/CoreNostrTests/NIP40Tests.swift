@@ -257,4 +257,36 @@ struct NIP40Tests {
     func tagNameConstant() throws {
         #expect(NIP40.tagName == "expiration")
     }
+    
+    @Test("A signed event given an expiration comes back unsigned")
+    func expirationUnsignsTheEvent() throws {
+        let keyPair = try KeyPair(privateKey: "0000000000000000000000000000000000000000000000000000000000000001")
+        let signed = try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 1, content: "Soon gone"))
+        #expect(try CoreNostr.verifyEvent(signed))
+        
+        let expiring = signed.withExpiration(after: .hours(1))
+        
+        // The old id and signature cover the event without the tag; they are not kept.
+        #expect(expiring.id.isEmpty)
+        #expect(expiring.sig.isEmpty)
+        #expect(expiring.createdAt == signed.createdAt)
+        #expect(expiring.content == signed.content)
+        
+        let resigned = try keyPair.signEvent(expiring)
+        #expect(resigned.id != signed.id)
+        #expect(resigned.expirationTimestamp == expiring.expirationTimestamp)
+        #expect(try CoreNostr.verifyEvent(resigned))
+    }
+    
+    @Test("An interval of any length is an interval, not a trap")
+    func hugeIntervals() {
+        #expect(NIP40.ExpirationInterval.minutes(.max).timeInterval.isFinite)
+        #expect(NIP40.ExpirationInterval.hours(.max).timeInterval.isFinite)
+        #expect(NIP40.ExpirationInterval.days(.max).timeInterval.isFinite)
+        #expect(NIP40.ExpirationInterval.days(.min).timeInterval.isFinite)
+        #expect(NIP40.ExpirationInterval.days(2).timeInterval == 172_800)
+        
+        // Further than any timestamp reaches: the last one there is.
+        #expect(NIP40.expirationTag(after: .days(.max)) == ["expiration", String(Int64.max)])
+    }
 }

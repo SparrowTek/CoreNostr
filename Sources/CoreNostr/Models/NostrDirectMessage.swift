@@ -20,11 +20,12 @@ import Foundation
 /// let directMessage = try NostrDirectMessage.create(
 ///     senderKeyPair: senderKeyPair,
 ///     recipientPublicKey: recipientPubkey,
-///     message: "Hello, this is a private message!",
-///     replyTo: nil
+///     message: "Hello, this is a private message!"
 /// )
-/// 
-/// let event = directMessage.createEvent(pubkey: senderKeyPair.publicKey)
+///
+/// let event = try senderKeyPair.signEvent(
+///     directMessage.createEvent(pubkey: senderKeyPair.publicKey)
+/// )
 /// ```
 ///
 /// ## Security Considerations
@@ -146,19 +147,19 @@ public struct NostrDirectMessage: Codable, Hashable, Sendable {
     
     /// Validates the encrypted content format.
     ///
-    /// - Returns: True if the content follows the NIP-04 format "encrypted?iv=base64_iv"
+    /// - Returns: True if the content follows the NIP-04 format "encrypted?iv=base64_iv":
+    ///   a ciphertext of whole AES blocks, at least one, and an initialisation vector
+    ///   of one block
     public func isValidEncryptedContent() -> Bool {
-        let components = encryptedContent.split(separator: "?", maxSplits: 1)
-        guard components.count == 2,
-              let ivParam = components[1].split(separator: "=", maxSplits: 1).last else {
+        let blockSize = 16
+        let parts = encryptedContent.components(separatedBy: "?iv=")
+        guard parts.count == 2,
+              let ciphertext = Data(base64Encoded: parts[0]),
+              let iv = Data(base64Encoded: parts[1]) else {
             return false
         }
         
-        let encryptedBase64 = String(components[0])
-        let ivBase64 = String(ivParam)
-        
-        return Data(base64Encoded: encryptedBase64) != nil &&
-               Data(base64Encoded: ivBase64) != nil
+        return !ciphertext.isEmpty && ciphertext.count.isMultiple(of: blockSize) && iv.count == blockSize
     }
     
     /// Gets the size of the encrypted content in bytes (before base64 encoding).

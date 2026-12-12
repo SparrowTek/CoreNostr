@@ -85,10 +85,12 @@ struct NIP58Tests {
         let thumbTags = definition.tags.filter { $0[0] == "thumb" }
         #expect(thumbTags.count == 3)
         
-        // Should be sorted by size
-        #expect(thumbTags[0][1] == "32x32")
-        #expect(thumbTags[1][1] == "64x64")
-        #expect(thumbTags[2][1] == "128x128")
+        // Sorted by size, and written as NIP-58 has it: the address, then the dimensions
+        #expect(thumbTags == [
+            ["thumb", "https://example.com/badge-32.png", "32x32"],
+            ["thumb", "https://example.com/badge-64.png", "64x64"],
+            ["thumb", "https://example.com/badge-128.png", "128x128"]
+        ])
     }
     
     @Test("Create badge award")
@@ -218,20 +220,25 @@ struct NIP58Tests {
                 ["name", "My Badge"],
                 ["description", "A test badge"],
                 ["image", "https://example.com/badge.png"],
-                ["thumb", "32x32", "https://example.com/badge-32.png"],
-                ["thumb", "64x64", "https://example.com/badge-64.png"]
+                ["thumb", "https://example.com/badge-32.png", "32x32"],
+                ["thumb", "https://example.com/badge-64.png", "64x64"],
+                ["thumb", "https://example.com/badge-unsized.png"]
             ],
             content: ""
         )
         
-        let definition = NIP58.parseBadgeDefinition(from: event)
-        #expect(definition != nil)
-        #expect(definition?.identifier == "my-badge")
-        #expect(definition?.name == "My Badge")
-        #expect(definition?.description == "A test badge")
-        #expect(definition?.image == "https://example.com/badge.png")
-        #expect(definition?.thumbnails?.count == 2)
-        #expect(definition?.issuer == issuerKeyPair.publicKey)
+        let definition = try #require(NIP58.parseBadgeDefinition(from: event))
+        #expect(definition.identifier == "my-badge")
+        #expect(definition.name == "My Badge")
+        #expect(definition.description == "A test badge")
+        #expect(definition.image == "https://example.com/badge.png")
+        #expect(definition.thumbnails == [
+            NIP58.BadgeImage(url: "https://example.com/badge-32.png", width: 32, height: 32),
+            NIP58.BadgeImage(url: "https://example.com/badge-64.png", width: 64, height: 64),
+            NIP58.BadgeImage(url: "https://example.com/badge-unsized.png")
+        ])
+        #expect(definition.issuer == issuerKeyPair.publicKey)
+        #expect(definition.coordinate == "30009:\(issuerKeyPair.publicKey):my-badge")
     }
     
     @Test("Parse badge award")
@@ -240,7 +247,7 @@ struct NIP58Tests {
             pubkey: issuerKeyPair.publicKey,
             kind: 8,
             tags: [
-                ["a", "30009:issuer-pubkey:badge-id"],
+                ["a", "30009:\(issuerKeyPair.publicKey):badge-id"],
                 ["p", userKeyPair1.publicKey],
                 ["p", userKeyPair2.publicKey]
             ],
@@ -249,7 +256,7 @@ struct NIP58Tests {
         
         let award = NIP58.parseBadgeAward(from: event)
         #expect(award != nil)
-        #expect(award?.badgeReference == "30009:issuer-pubkey:badge-id")
+        #expect(award?.badgeReference == "30009:\(issuerKeyPair.publicKey):badge-id")
         #expect(award?.awardedTo.count == 2)
         #expect(award?.awardedTo.contains(userKeyPair1.publicKey) == true)
         #expect(award?.awardedTo.contains(userKeyPair2.publicKey) == true)
@@ -304,7 +311,7 @@ struct NIP58Tests {
         let noPTags = NostrEvent(
             pubkey: issuerKeyPair.publicKey,
             kind: 8,
-            tags: [["a", "30009:issuer:badge"]],
+            tags: [["a", "30009:\(issuerKeyPair.publicKey):badge"]],
             content: ""
         )
         #expect(NIP58.parseBadgeAward(from: noPTags) == nil)
@@ -375,5 +382,263 @@ struct NIP58Tests {
         
         let parsedProfile = NIP58.parseProfileBadges(from: profileBadges)
         #expect(parsedProfile?.count == 1)
+    }
+
+    // MARK: - Thumbnails
+
+    @Test("NIP-58's own badge definition")
+    func specExampleDefinition() throws {
+        let event = NostrEvent(
+            pubkey: issuerKeyPair.publicKey,
+            kind: 30009,
+            tags: [
+                ["d", "bravery"],
+                ["name", "Medal of Bravery"],
+                ["description", "Awarded to users demonstrating bravery"],
+                ["image", "https://nostr.academy/awards/bravery.png", "1024x1024"],
+                ["thumb", "https://nostr.academy/awards/bravery_256x256.png", "256x256"]
+            ],
+            content: ""
+        )
+
+        let definition = try #require(NIP58.parseBadgeDefinition(from: event))
+        #expect(definition.name == "Medal of Bravery")
+        #expect(definition.image == "https://nostr.academy/awards/bravery.png")
+        #expect(definition.thumbnails == [NIP58.BadgeImage(url: "https://nostr.academy/awards/bravery_256x256.png", width: 256, height: 256)])
+    }
+
+    @Test("A definition written by this library reads back with its thumbnails")
+    func thumbnailRoundTrip() throws {
+        let event = try NIP58.createBadgeDefinition(
+            identifier: "sizes",
+            thumbnails: [.xlarge: "https://example.com/256.png", .tiny: "https://example.com/16.png"],
+            keyPair: issuerKeyPair
+        )
+
+        #expect(NIP58.parseBadgeDefinition(from: event)?.thumbnails == [
+            NIP58.BadgeImage(url: "https://example.com/16.png", width: 16, height: 16),
+            NIP58.BadgeImage(url: "https://example.com/256.png", width: 256, height: 256)
+        ])
+    }
+
+    @Test("Thumbnails written dimensions-first, as this library used to, are still read")
+    func legacyThumbnailOrder() throws {
+        let event = NostrEvent(
+            pubkey: issuerKeyPair.publicKey,
+            kind: 30009,
+            tags: [["d", "old"], ["thumb", "32x32", "https://example.com/badge-32.png"]],
+            content: ""
+        )
+
+        #expect(NIP58.parseBadgeDefinition(from: event)?.thumbnails == [NIP58.BadgeImage(url: "https://example.com/badge-32.png", width: 32, height: 32)])
+    }
+
+    @Test("Dimensions that are no dimensions leave a thumbnail without them", arguments: ["", "big", "32", "32x", "x32", "0x0", "-1x5", "32x32x32"])
+    func unusableDimensions(dimensions: String) throws {
+        let event = NostrEvent(
+            pubkey: issuerKeyPair.publicKey,
+            kind: 30009,
+            tags: [["d", "odd"], ["thumb", "https://example.com/badge.png", dimensions]],
+            content: ""
+        )
+
+        #expect(NIP58.parseBadgeDefinition(from: event)?.thumbnails == [NIP58.BadgeImage(url: "https://example.com/badge.png")])
+    }
+
+    @Test("The thumbnail for a space is the smallest that fills it, else the largest")
+    func thumbnailForWidth() throws {
+        let event = NostrEvent(
+            pubkey: issuerKeyPair.publicKey,
+            kind: 30009,
+            tags: [
+                ["d", "sizes"],
+                ["thumb", "https://example.com/unsized.png"],
+                ["thumb", "https://example.com/256.png", "256x256"],
+                ["thumb", "https://example.com/32.png", "32x32"],
+                ["thumb", "https://example.com/64.png", "64x64"]
+            ],
+            content: ""
+        )
+        let definition = try #require(NIP58.parseBadgeDefinition(from: event))
+
+        #expect(definition.thumbnail(forWidth: 16)?.url == "https://example.com/32.png")
+        #expect(definition.thumbnail(forWidth: 32)?.url == "https://example.com/32.png")
+        #expect(definition.thumbnail(forWidth: 33)?.url == "https://example.com/64.png")
+        #expect(definition.thumbnail(forWidth: 200)?.url == "https://example.com/256.png")
+        #expect(definition.thumbnail(forWidth: 1000)?.url == "https://example.com/256.png")
+
+        let unsizedOnly = NostrEvent(pubkey: issuerKeyPair.publicKey, kind: 30009, tags: [["d", "x"], ["thumb", "https://example.com/unsized.png"]], content: "")
+        #expect(NIP58.parseBadgeDefinition(from: unsizedOnly)?.thumbnail(forWidth: 64)?.url == "https://example.com/unsized.png")
+
+        let none = NostrEvent(pubkey: issuerKeyPair.publicKey, kind: 30009, tags: [["d", "x"]], content: "")
+        #expect(NIP58.parseBadgeDefinition(from: none)?.thumbnail(forWidth: 64) == nil)
+        #expect(NIP58.parseBadgeDefinition(from: none)?.thumbnails.isEmpty == true)
+    }
+
+    // MARK: - Who may award
+
+    @Test("Only the key that defined a badge awards it")
+    func onlyTheIssuerAwards() throws {
+        let definition = try NIP58.createBadgeDefinition(identifier: "bravery", keyPair: issuerKeyPair)
+
+        #expect(throws: NostrError.self) {
+            try NIP58.createBadgeAward(badgeDefinition: definition, awardedTo: [userKeyPair1.publicKey], keyPair: userKeyPair1)
+        }
+
+        // What someone else publishes as an "award" of the issuer's badge to themselves:
+        let forged = try userKeyPair1.signEvent(NostrEvent(
+            pubkey: userKeyPair1.publicKey,
+            kind: 8,
+            tags: [["a", "30009:\(issuerKeyPair.publicKey):bravery"], ["p", userKeyPair1.publicKey]],
+            content: ""
+        ))
+        #expect(NIP58.parseBadgeAward(from: forged) == nil)
+        #expect(throws: NostrError.self) {
+            try NIP58.BadgeDisplay(definition: definition, award: forged)
+        }
+    }
+
+    @Test("An award names somebody")
+    func awardNeedsRecipients() throws {
+        let definition = try NIP58.createBadgeDefinition(identifier: "bravery", keyPair: issuerKeyPair)
+
+        #expect(throws: NostrError.self) {
+            try NIP58.createBadgeAward(badgeDefinition: definition, awardedTo: [], keyPair: issuerKeyPair)
+        }
+    }
+
+    @Test("What is not the address of a badge definition has no issuer", arguments: [
+        "", "30009", "30009:", "30009:abc:bravery", "1:b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9:bravery",
+        "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9"
+    ])
+    func notABadgeAddress(coordinate: String) {
+        #expect(NIP58.issuer(ofBadgeAt: coordinate) == nil)
+    }
+
+    @Test("The issuer is read from a badge's address, whatever its identifier holds")
+    func issuerOfAddress() {
+        let issuer = "b0635d6a9851d3aed0cd6c495b282167acf761729078d975fc341b22650b07b9"
+        #expect(NIP58.issuer(ofBadgeAt: "30009:\(issuer):bravery") == issuer)
+        #expect(NIP58.issuer(ofBadgeAt: "30009:\(issuer):with:colons") == issuer)
+        #expect(NIP58.issuer(ofBadgeAt: "30009:\(issuer):") == issuer)
+    }
+
+    @Test("A display pairs a badge with an award of that badge, not of another")
+    func displayNeedsMatchingAward() throws {
+        let bravery = try NIP58.createBadgeDefinition(identifier: "bravery", keyPair: issuerKeyPair)
+        let honor = try NIP58.createBadgeDefinition(identifier: "honor", keyPair: issuerKeyPair)
+        let honorAward = try NIP58.createBadgeAward(badgeDefinition: honor, awardedTo: [userKeyPair1.publicKey], keyPair: issuerKeyPair)
+
+        #expect(throws: NostrError.self) {
+            try NIP58.BadgeDisplay(definition: bravery, award: honorAward)
+        }
+        #expect(throws: Never.self) {
+            try NIP58.BadgeDisplay(definition: honor, award: honorAward)
+        }
+    }
+
+    // MARK: - Profile badges
+
+    @Test("A profile that shows no badges has an empty list, not no list")
+    func emptyProfileBadges() throws {
+        let event = try NIP58.createProfileBadges(badges: [], keyPair: userKeyPair1)
+
+        #expect(event.tags == [["d", "profile_badges"]])
+        #expect(NIP58.parseProfileBadges(from: event) == [])
+    }
+
+    @Test("What is not a profile badges event has no list")
+    func notProfileBadges() {
+        let otherIdentifier = NostrEvent(pubkey: userKeyPair1.publicKey, kind: 30008, tags: [["d", "something-else"]], content: "")
+        let otherKind = NostrEvent(pubkey: userKeyPair1.publicKey, kind: 30009, tags: [["d", "profile_badges"]], content: "")
+
+        #expect(NIP58.parseProfileBadges(from: otherIdentifier) == nil)
+        #expect(NIP58.parseProfileBadges(from: otherKind) == nil)
+    }
+
+    @Test("Only an e tag right behind its a tag makes a badge")
+    func unpairedTagsAreIgnored() {
+        let event = NostrEvent(
+            pubkey: userKeyPair1.publicKey,
+            kind: 30008,
+            tags: [
+                ["d", "profile_badges"],
+                ["e", "award-without-definition"],
+                ["a", "30009:issuer:lonely"],
+                ["a", "30009:issuer:first"],
+                ["e", "award-1", "wss://nostr.academy"],
+                ["e", "award-without-definition-2"],
+                ["a", "30009:issuer:interrupted"],
+                ["client", "something"],
+                ["e", "award-after-interruption"],
+                ["a", "30009:issuer:second"],
+                ["e", "award-2", ""],
+                ["a", "30009:issuer:trailing"]
+            ],
+            content: ""
+        )
+
+        #expect(NIP58.parseProfileBadges(from: event) == [
+            NIP58.BadgeDisplay(badgeDefinitionTag: "30009:issuer:first", badgeAwardEventId: "award-1", relayHint: "wss://nostr.academy"),
+            NIP58.BadgeDisplay(badgeDefinitionTag: "30009:issuer:second", badgeAwardEventId: "award-2")
+        ])
+    }
+
+    @Test("A relay hint is written with the award, and read back")
+    func relayHintRoundTrip() throws {
+        let definition = try NIP58.createBadgeDefinition(identifier: "bravery", keyPair: issuerKeyPair)
+        let award = try NIP58.createBadgeAward(badgeDefinition: definition, awardedTo: [userKeyPair1.publicKey], keyPair: issuerKeyPair)
+        let display = try NIP58.BadgeDisplay(definition: definition, award: award, relayHint: "wss://nostr.academy")
+
+        let event = try NIP58.createProfileBadges(badges: [display], keyPair: userKeyPair1)
+
+        #expect(event.tags == [
+            ["d", "profile_badges"],
+            ["a", "30009:\(issuerKeyPair.publicKey):bravery"],
+            ["e", award.id, "wss://nostr.academy"]
+        ])
+        #expect(NIP58.parseProfileBadges(from: event) == [display])
+    }
+
+    @Test("A badge on a profile holds up only with the award it names, to that profile's owner")
+    func profileBadgeHoldsUp() throws {
+        let definition = try NIP58.createBadgeDefinition(identifier: "bravery", keyPair: issuerKeyPair)
+        let award = try NIP58.createBadgeAward(badgeDefinition: definition, awardedTo: [userKeyPair1.publicKey], keyPair: issuerKeyPair)
+        let display = try NIP58.BadgeDisplay(definition: definition, award: award)
+
+        #expect(NIP58.isAwarded(display, by: award, to: userKeyPair1.publicKey))
+
+        // Somebody the badge was not awarded to lists it on their profile.
+        #expect(!NIP58.isAwarded(display, by: award, to: userKeyPair2.publicKey))
+
+        // A profile names a real award next to another badge's address.
+        let other = NIP58.BadgeDisplay(badgeDefinitionTag: "30009:\(issuerKeyPair.publicKey):honor", badgeAwardEventId: award.id)
+        #expect(!NIP58.isAwarded(other, by: award, to: userKeyPair1.publicKey))
+
+        // Another event than the one the profile names.
+        let secondAward = try NIP58.createBadgeAward(badgeDefinition: definition, awardedTo: [userKeyPair1.publicKey], content: "again", keyPair: issuerKeyPair)
+        #expect(!NIP58.isAwarded(display, by: secondAward, to: userKeyPair1.publicKey))
+
+        // An "award" the recipient signed for themselves.
+        let forged = try userKeyPair1.signEvent(NostrEvent(
+            pubkey: userKeyPair1.publicKey,
+            kind: 8,
+            tags: [["a", definition.coordinate ?? ""], ["p", userKeyPair1.publicKey]],
+            content: ""
+        ))
+        let forgedDisplay = NIP58.BadgeDisplay(badgeDefinitionTag: "30009:\(issuerKeyPair.publicKey):bravery", badgeAwardEventId: forged.id)
+        #expect(!NIP58.isAwarded(forgedDisplay, by: forged, to: userKeyPair1.publicKey))
+    }
+
+    // MARK: - Filters
+
+    @Test("The definitions filter asks for the identifiers it is given")
+    func definitionFilterIdentifiers() {
+        let filter = Filter.badgeDefinitions(issuers: [issuerKeyPair.publicKey], identifiers: ["bravery", "honor"])
+
+        #expect(filter.kinds == [30009])
+        #expect(filter.authors == [issuerKeyPair.publicKey])
+        #expect(filter.tags == ["d": ["bravery", "honor"]])
+        #expect(Filter.badgeDefinitions(issuers: [issuerKeyPair.publicKey]).tags == nil)
     }
 }

@@ -167,7 +167,8 @@ struct NIP27Tests {
         let tags = NostrTextProcessor.createTags(from: text)
         #expect(tags.count == 2)
         #expect(tags[0] == ["p", pubkey])
-        #expect(tags[1] == ["e", eventId])
+        // A note cited in the text is a quote, not a reply: `q`, never `e`.
+        #expect(tags[1] == ["q", eventId])
     }
     
     @Test("NostrEvent content references")
@@ -218,7 +219,8 @@ struct NIP27Tests {
         #expect(content.contains("nostr:"))
         #expect(tags.count >= 2)
         #expect(tags.contains(["p", profile.pubkey]))
-        #expect(tags.contains(["e", event.eventId]))
+        #expect(tags.contains(["q", event.eventId]))
+        #expect(!tags.contains { $0.first == "e" })
     }
     
     @Test("Replace mention with nostr URI")
@@ -273,7 +275,8 @@ struct NIP27Tests {
         #expect(event.content == content)
         #expect(event.tags.count >= 2)
         #expect(event.tags.contains(["p", pubkey]))
-        #expect(event.tags.contains(["e", eventId]))
+        #expect(event.tags.contains(["q", eventId]))
+        #expect(!event.tags.contains { $0.first == "e" })
     }
     
     @Test("Invalid URI returns nil")
@@ -292,7 +295,7 @@ struct NIP27Tests {
         }
     }
     
-    @Test("Parse naddr reference", .disabled("Related to NIP19 naddr issue"))
+    @Test("Parse naddr reference")
     func testParseNAddrReference() throws {
         let addr = try NAddr(
             identifier: "my-article",
@@ -315,5 +318,73 @@ struct NIP27Tests {
         } else {
             Issue.record("Expected address reference")
         }
+    }
+
+    // MARK: - Tags for citations
+
+    @Test("An nevent in the text becomes a q tag with its relay and author, and a p tag for the author")
+    func testQuoteTagFromNevent() throws {
+        let eventId = "45326f5d6962881b52ba562a2e5e0b43c90e6e3c5f30a1c7e305c6b99f5f1a5e"
+        let author = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        let nevent = try Bech32Entity.nevent(NEvent(eventId: eventId, relays: ["wss://relay.example.com", "wss://other.example.com"], author: author, kind: 1)).encoded
+
+        #expect(NostrTextProcessor.createTags(from: "see nostr:\(nevent)") == [
+            ["q", eventId, "wss://relay.example.com", author],
+            ["p", author]
+        ])
+    }
+
+    @Test("An author without a relay keeps its place in the q tag")
+    func testQuoteTagWithoutRelay() throws {
+        let eventId = "45326f5d6962881b52ba562a2e5e0b43c90e6e3c5f30a1c7e305c6b99f5f1a5e"
+        let author = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        let nevent = try Bech32Entity.nevent(NEvent(eventId: eventId, author: author)).encoded
+
+        #expect(NostrTextProcessor.createTags(from: "nostr:\(nevent)") == [["q", eventId, "", author], ["p", author]])
+    }
+
+    @Test("An naddr in the text becomes a q tag with the address, and a p tag for its author")
+    func testQuoteTagFromNaddr() throws {
+        let author = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        let withRelay = try Bech32Entity.naddr(NAddr(identifier: "my-article", pubkey: author, kind: 30023, relays: ["wss://relay.example.com"])).encoded
+        let withoutRelay = try Bech32Entity.naddr(NAddr(identifier: "other", pubkey: author, kind: 30023)).encoded
+
+        #expect(NostrTextProcessor.createTags(from: "nostr:\(withRelay) and nostr:\(withoutRelay)") == [
+            ["q", "30023:\(author):my-article", "wss://relay.example.com"],
+            ["p", author],
+            ["q", "30023:\(author):other"]
+        ])
+    }
+
+    @Test("An nprofile's first relay goes along in the p tag")
+    func testProfileTagWithRelay() throws {
+        let pubkey = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        let nprofile = try Bech32Entity.nprofile(NProfile(pubkey: pubkey, relays: ["wss://relay.example.com"])).encoded
+
+        #expect(NostrTextProcessor.createTags(from: "nostr:\(nprofile)") == [["p", pubkey, "wss://relay.example.com"]])
+    }
+
+    @Test("What the text names twice is tagged once")
+    func testTagsAreNotRepeated() throws {
+        let pubkey = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        let eventId = "45326f5d6962881b52ba562a2e5e0b43c90e6e3c5f30a1c7e305c6b99f5f1a5e"
+        let npub = try Bech32Entity.npub(pubkey).encoded
+        let note = try Bech32Entity.note(eventId).encoded
+        let nevent = try Bech32Entity.nevent(NEvent(eventId: eventId, author: pubkey)).encoded
+
+        let tags = NostrTextProcessor.createTags(from: "nostr:\(npub) nostr:\(note) nostr:\(npub) nostr:\(nevent) nostr:\(note)")
+
+        #expect(tags == [["p", pubkey], ["q", eventId]])
+    }
+
+    @Test("The mention builder cites an event with a q tag and tells its author")
+    func testMentionBuilderQuote() throws {
+        let eventId = "45326f5d6962881b52ba562a2e5e0b43c90e6e3c5f30a1c7e305c6b99f5f1a5e"
+        let author = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        var builder = MentionBuilder(content: "Look:")
+        builder.addEventReference(try NEvent(eventId: eventId, relays: ["wss://relay.example.com"], author: author, kind: 1))
+
+        let (_, tags) = builder.build()
+        #expect(tags == [["q", eventId, "wss://relay.example.com", author], ["p", author]])
     }
 }

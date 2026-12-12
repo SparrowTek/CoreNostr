@@ -72,8 +72,14 @@ public struct NostrReaction: Sendable {
     /// The event being reacted to
     public let eventId: String
     
-    /// The pubkey of the event author being reacted to
-    public let eventPubkey: String
+    /// The pubkey of the event author being reacted to, where the reaction names one.
+    ///
+    /// NIP-25 has a reaction carry it (SHOULD), not every reaction does.
+    public let eventPubkey: String?
+    
+    /// The address (`kind:pubkey:d-tag`) of the event being reacted to, where it is an
+    /// addressable event and the reaction says so.
+    public let eventCoordinate: String?
     
     /// The kind of the event being reacted to (optional)
     public let eventKind: EventKind?
@@ -90,7 +96,8 @@ public struct NostrReaction: Sendable {
     /// Initialize a reaction to an event
     public init(
         eventId: String,
-        eventPubkey: String,
+        eventPubkey: String?,
+        eventCoordinate: String? = nil,
         eventKind: EventKind? = nil,
         reaction: ReactionContent,
         customEmojiURL: URL? = nil,
@@ -98,6 +105,7 @@ public struct NostrReaction: Sendable {
     ) {
         self.eventId = eventId
         self.eventPubkey = eventPubkey
+        self.eventCoordinate = eventCoordinate
         self.eventKind = eventKind
         self.reaction = reaction
         self.customEmojiURL = customEmojiURL
@@ -105,7 +113,7 @@ public struct NostrReaction: Sendable {
     }
 }
 
-/// Represents a reaction to a website
+/// Represents a reaction to a website (kind 17, with the `k` and `i` tags of NIP-73)
 public struct NostrWebsiteReaction: Sendable {
     /// The normalized URL being reacted to
     public let url: URL
@@ -132,26 +140,38 @@ public struct NostrWebsiteReaction: Sendable {
 
 public extension CoreNostr {
     /// Create a reaction event to another event
+    ///
+    /// The tags are the ones NIP-25 describes: an `e` tag with the relay and the author
+    /// as hints, a `p` tag with the relay as a hint, an `a` tag where the event is
+    /// addressable, and a `k` tag.
+    ///
+    /// - Parameters:
+    ///   - eventId: The id of the event reacted to
+    ///   - eventPubkey: Its author
+    ///   - eventCoordinate: Its address (`kind:pubkey:d-tag`), if it is an addressable event
+    ///   - eventKind: Its kind
+    ///   - reaction: The reaction
+    ///   - customEmojiURL: The picture of a custom emoji reaction
+    ///   - relayHint: A relay the event can be found on
+    ///   - keyPair: Who reacts
     static func createReaction(
         to eventId: String,
         eventPubkey: String,
+        eventCoordinate: String? = nil,
         eventKind: EventKind? = nil,
         reaction: ReactionContent,
         customEmojiURL: URL? = nil,
         relayHint: String? = nil,
         keyPair: KeyPair
     ) throws -> NostrEvent {
-        var tags: [[String]] = []
-        
-        // Add event tag
-        var eventTag = ["e", eventId]
-        if let relayHint = relayHint {
-            eventTag.append(relayHint)
+        var tags: [[String]] = [["e", eventId, relayHint ?? "", eventPubkey]]
+
+        if let eventCoordinate {
+            tags.append(["a", eventCoordinate, relayHint ?? "", eventPubkey])
         }
-        tags.append(eventTag)
         
         // Add pubkey tag
-        tags.append(["p", eventPubkey])
+        tags.append(relayHint.map { ["p", eventPubkey, $0] } ?? ["p", eventPubkey])
         
         // Add kind tag if provided
         if let eventKind = eventKind {
@@ -174,17 +194,21 @@ public extension CoreNostr {
     }
     
     /// Create a reaction event to a website
+    ///
+    /// The page is named the way NIP-73 names external content: a `k` tag saying `web` and
+    /// an `i` tag with the address, normalized and without its fragment.
     static func createWebsiteReaction(
         to url: URL,
         reaction: ReactionContent,
         customEmojiURL: URL? = nil,
         keyPair: KeyPair
     ) throws -> NostrEvent {
-        var tags: [[String]] = []
-        
-        // Add normalized URL tag
-        let normalizedURL = normalizeURL(url)
-        tags.append(["r", normalizedURL])
+        // A page is something a browser can be sent to; anything else is no `web` content.
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host(), !host.isEmpty else {
+            throw NostrError.invalidURI(uri: url.absoluteString, reason: "A website reaction needs an http or https address")
+        }
+        var tags: [[String]] = [["k", "web"], ["i", normalizeURL(url)]]
         
         // Add emoji tag for custom emoji
         if case .customEmoji(let shortcode) = reaction,
@@ -209,20 +233,19 @@ public extension NostrEvent {
     func parseReaction() -> NostrReaction? {
         guard kind == EventKind.reaction.rawValue else { return nil }
         
-        // Find required tags
-        let eTags = tags.filter { $0.count >= 2 && $0[0] == "e" }
-        let pTags = tags.filter { $0.count >= 2 && $0[0] == "p" }
-        
         // NIP-25: the event reacted to is the last `e` tag and its author the
-        // last `p` tag — earlier ones are there for the thread's sake.
-        guard let eTag = eTags.last,
-              let pTag = pTags.last else {
+        // last `p` tag — earlier ones are there for the thread's sake. The `e` tag
+        // has to be there; the `p` tag should be, and where it is not, the author
+        // may still be named as the hint in the `e` tag.
+        guard let eTag = tags.last(where: { $0.count >= 2 && $0[0] == "e" }) else {
             return nil
         }
         
         let eventId = eTag[1]
-        let eventPubkey = pTag[1]
-        let relayHint = eTag.count > 2 ? eTag[2] : nil
+        let relayHint = eTag.count > 2 && !eTag[2].isEmpty ? eTag[2] : nil
+        let hintedAuthor = eTag.count > 3 && Validation.isValidPublicKey(eTag[3]) ? eTag[3] : nil
+        let eventPubkey = tags.last(where: { $0.count >= 2 && $0[0] == "p" })?[1] ?? hintedAuthor
+        let eventCoordinate = tags.last(where: { $0.count >= 2 && $0[0] == "a" })?[1]
         
         // Parse optional kind tag
         let kTag = tags.first { $0.count >= 2 && $0[0] == "k" }
@@ -241,6 +264,7 @@ public extension NostrEvent {
         return NostrReaction(
             eventId: eventId,
             eventPubkey: eventPubkey,
+            eventCoordinate: eventCoordinate,
             eventKind: eventKind,
             reaction: reaction,
             customEmojiURL: customEmojiURL,
@@ -252,10 +276,15 @@ public extension NostrEvent {
     func parseWebsiteReaction() -> NostrWebsiteReaction? {
         guard kind == EventKind.websiteReaction.rawValue else { return nil }
         
-        // Find required URL tag
-        let rTag = tags.first { $0.count >= 2 && $0[0] == "r" }
-        guard let rTag = rTag,
-              let url = URL(string: rTag[1]) else {
+        // The page is in an `i` tag (NIP-73). Events this library wrote before it
+        // followed NIP-73 carry it in an `r` tag; those are still read.
+        func page(inTagsNamed name: String) -> URL? {
+            tags.lazy
+                .filter { $0.count >= 2 && $0[0] == name }
+                .compactMap { URL(string: $0[1]) }
+                .first { ["http", "https"].contains($0.scheme?.lowercased()) }
+        }
+        guard let url = page(inTagsNamed: "i") ?? page(inTagsNamed: "r") else {
             return nil
         }
         

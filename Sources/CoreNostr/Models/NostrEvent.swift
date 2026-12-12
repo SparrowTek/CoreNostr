@@ -113,7 +113,7 @@ public struct NostrEvent: Codable, Hashable, Sendable {
         content: String
     ) {
         self.pubkey = pubkey
-        self.createdAt = Int64(createdAt.timeIntervalSince1970)
+        self.createdAt = createdAt.unixSeconds
         self.kind = kind
         self.tags = tags
         self.content = content

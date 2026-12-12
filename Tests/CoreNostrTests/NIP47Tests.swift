@@ -109,7 +109,7 @@ struct NIP47Tests {
 
     @Test("NWCTransaction decodes with all fields present")
     func testTransactionFullDecode() throws {
-        let json = """
+        let json = Data("""
         {
             "type": "incoming",
             "state": "settled",
@@ -125,7 +125,7 @@ struct NIP47Tests {
             "settled_at": 1693877000,
             "metadata": {"key": "value"}
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
         let tx = try JSONDecoder().decode(NWCTransaction.self, from: json)
         #expect(tx.type == .incoming)
@@ -138,13 +138,13 @@ struct NIP47Tests {
 
     @Test("NWCTransaction decodes with missing optional fields")
     func testTransactionMinimalDecode() throws {
-        let json = """
+        let json = Data("""
         {
             "type": "outgoing",
             "amount": 1000,
             "created_at": 1693876973
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
         let tx = try JSONDecoder().decode(NWCTransaction.self, from: json)
         #expect(tx.type == .outgoing)
@@ -158,7 +158,7 @@ struct NIP47Tests {
 
     @Test("NWCTransaction decodes with unknown type and state values")
     func testTransactionUnknownEnumValues() throws {
-        let json = """
+        let json = Data("""
         {
             "type": "refund",
             "state": "processing",
@@ -166,7 +166,7 @@ struct NIP47Tests {
             "amount": 2000,
             "created_at": 1693876973
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
         let tx = try JSONDecoder().decode(NWCTransaction.self, from: json)
         #expect(tx.type == .unknown("refund"))
@@ -177,7 +177,7 @@ struct NIP47Tests {
 
     @Test("NWCResponse decodes with unknown error code")
     func testResponseUnknownErrorCode() throws {
-        let json = """
+        let json = Data("""
         {
             "result_type": "pay_invoice",
             "error": {
@@ -186,7 +186,7 @@ struct NIP47Tests {
             },
             "result": null
         }
-        """.data(using: .utf8)!
+        """.utf8)
 
         let response = try JSONDecoder().decode(NWCResponse.self, from: json)
         #expect(response.error?.code == .unknown("BUDGET_EXCEEDED"))
@@ -206,6 +206,38 @@ struct NIP47Tests {
         let error = try #require(response.error)
         #expect(error.code == code)
         #expect(error.message == message)
+    }
+
+    @Test("A response that does not name its method still decodes", arguments: [
+        #"{"error":{"code":"UNAUTHORIZED","message":"no"}}"#,
+        #"{"error":{"code":"UNAUTHORIZED","message":"no"},"result":null}"#,
+        #"{"result_type":null,"error":{"code":"UNAUTHORIZED","message":"no"}}"#
+    ])
+    func testResponseWithoutResultType(json: String) throws {
+        let response = try JSONDecoder().decode(NWCResponse.self, from: Data(json.utf8))
+        #expect(response.resultType.isEmpty)
+        #expect(response.error?.code == .unauthorized)
+        #expect(response.result == nil)
+    }
+
+    @Test("A response is read with its label, its result, or neither")
+    func testResponseShapes() throws {
+        let answered = try JSONDecoder().decode(
+            NWCResponse.self,
+            from: Data(#"{"result_type":"get_balance","error":null,"result":{"balance":21000}}"#.utf8)
+        )
+        #expect(answered.resultType == "get_balance")
+        #expect(answered.error == nil)
+        #expect(answered.result?["balance"]?.value as? Int == 21_000)
+
+        let unlabelled = try JSONDecoder().decode(NWCResponse.self, from: Data(#"{"result":{}}"#.utf8))
+        #expect(unlabelled.resultType.isEmpty)
+        #expect(unlabelled.result?.isEmpty == true)
+
+        // Written out and read back, it is the same response.
+        let again = try JSONDecoder().decode(NWCResponse.self, from: JSONEncoder().encode(answered))
+        #expect(again.resultType == answered.resultType)
+        #expect(again.result == answered.result)
     }
 
     @Test("An error describes itself without a dangling separator")
@@ -335,6 +367,113 @@ struct NIP47Tests {
         // Directly nested wrapper unwraps rather than throwing
         let nested = try JSONEncoder().encode(AnyCodable(AnyCodable("x")))
         #expect(String(decoding: nested, as: UTF8.self) == #""x""#)
+    }
+
+    @Test("AnyCodable gives back the value it was given, with the type it had")
+    func testAnyCodableKeepsTypes() {
+        #expect(AnyCodable(Int64(123)).value as? Int64 == 123)
+        #expect(AnyCodable(42).value as? Int == 42)
+        #expect(AnyCodable(UInt64.max).value as? UInt64 == .max)
+        #expect(AnyCodable(1.5).value as? Double == 1.5)
+        #expect(AnyCodable(true).value as? Bool == true)
+        #expect(AnyCodable("text").value as? String == "text")
+        #expect(AnyCodable(NSNull()).value is NSNull)
+
+        // A whole number is not taken for a boolean, nor the other way round.
+        #expect(AnyCodable(1).value as? Bool == nil)
+        #expect(AnyCodable(true).value as? Int == nil)
+
+        // Containers come back as plain values, wrappers inside them unwrapped.
+        let array = AnyCodable([AnyCodable("a"), AnyCodable(Int64(2))]).value as? [Any]
+        #expect(array?.first as? String == "a")
+        #expect(array?.last as? Int64 == 2)
+        let object = AnyCodable(["key": AnyCodable("value"), "plain": 7] as [String: Any]).value as? [String: Any]
+        #expect(object?["key"] as? String == "value")
+        #expect(object?["plain"] as? Int == 7)
+
+        // A wrapper in a wrapper is one value.
+        #expect(AnyCodable(AnyCodable("x")).value as? String == "x")
+    }
+
+    @Test("AnyCodable round-trips every JSON shape, nested")
+    func testAnyCodableRoundTrip() throws {
+        let json = #"{"a":[1,2.5,"three",true,null,{"deep":[false]}],"b":{"c":-7},"big":18446744073709551615}"#
+        let decoded = try JSONDecoder().decode([String: AnyCodable].self, from: Data(json.utf8))
+
+        let list = try #require(decoded["a"]?.value as? [Any])
+        #expect(list.count == 6)
+        #expect(list[0] as? Int == 1)
+        #expect(list[1] as? Double == 2.5)
+        #expect(list[2] as? String == "three")
+        #expect(list[3] as? Bool == true)
+        #expect(list[4] is NSNull)
+        #expect(((list[5] as? [String: Any])?["deep"] as? [Any])?.first as? Bool == false)
+        #expect((decoded["b"]?.value as? [String: Any])?["c"] as? Int == -7)
+        #expect(decoded["big"]?.value as? UInt64 == .max)
+
+        // Encoded again and read again, it is the same value.
+        let again = try JSONDecoder().decode([String: AnyCodable].self, from: JSONEncoder().encode(decoded))
+        #expect(again == decoded)
+    }
+
+    @Test("AnyCodable values compare and hash by what they hold")
+    func testAnyCodableEquality() {
+        #expect(AnyCodable("a") == AnyCodable("a"))
+        #expect(AnyCodable("a") != AnyCodable("b"))
+        #expect(AnyCodable(["k": 1]) == AnyCodable(["k": AnyCodable(1)]))
+        #expect(Set([AnyCodable(1), AnyCodable(1), AnyCodable("1")]).count == 2)
+
+        // A transaction is a value too, metadata and all.
+        let transaction = NWCTransaction(type: .incoming, amount: 1_000, createdAt: 1_700_000_000, metadata: ["comment": AnyCodable("thanks")])
+        #expect(transaction == transaction)
+        #expect(transaction != NWCTransaction(type: .incoming, amount: 1_000, createdAt: 1_700_000_000, metadata: ["comment": AnyCodable("no thanks")]))
+    }
+
+    @Test("AnyCodable refuses to encode what JSON has no form for, and says what it was")
+    func testAnyCodableUnsupportedValue() {
+        struct NotJSON {}
+        #expect(throws: EncodingError.self) {
+            try JSONEncoder().encode(AnyCodable(NotJSON()))
+        }
+        #expect(throws: EncodingError.self) {
+            try JSONEncoder().encode(["nested": AnyCodable([AnyCodable(Date())])])
+        }
+    }
+
+    @Test("An AnyCodable can be handed to another task")
+    func testAnyCodableIsSendable() async {
+        let value = AnyCodable(["amount": Int64(21_000), "memo": "zap"] as [String: Any])
+        let amount = await Task.detached { (value.value as? [String: Any])?["amount"] as? Int64 }.value
+        #expect(amount == 21_000)
+    }
+
+    // MARK: - Budget
+
+    @Test("What is left of a budget is never negative, whatever the wallet sent", arguments: [
+        (used: Int64(2_000), total: Int64(10_000), remaining: Int64(8_000)),
+        (used: 10_000, total: 10_000, remaining: 0),
+        (used: 12_000, total: 10_000, remaining: 0),
+        (used: -5, total: 10_000, remaining: 10_000),
+        (used: 1, total: 0, remaining: 0),
+        (used: 1, total: .min, remaining: 0),
+        (used: .min, total: .max, remaining: .max),
+        (used: .max, total: .max, remaining: 0)
+    ])
+    func testBudgetRemaining(used: Int64, total: Int64, remaining: Int64) {
+        #expect(NWCBudget(used: used, total: total).remaining == remaining)
+    }
+
+    @Test("A renewal period reads back as it was written, known or not", arguments: ["daily", "weekly", "monthly", "yearly", "never", "fortnightly"])
+    func testBudgetRenewalPeriod(rawValue: String) {
+        #expect(NWCBudget.RenewalPeriod(rawValue: rawValue).rawValue == rawValue)
+        #expect((NWCBudget.RenewalPeriod(rawValue: rawValue) == .unknown(rawValue)) == (rawValue == "fortnightly"))
+    }
+
+    @Test("get_budget is a method a wallet can announce")
+    func testGetBudgetMethod() throws {
+        let info = try #require(NWCInfo(content: "pay_invoice get_budget some_future_method", tags: []))
+        #expect(info.methods == [.payInvoice, .getBudget])
+        #expect(NWCMethod(rawValue: "get_budget") == .getBudget)
     }
 
     // MARK: - Info event

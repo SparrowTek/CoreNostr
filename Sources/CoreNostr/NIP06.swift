@@ -93,6 +93,13 @@ public struct NIP06: Sendable {
     /// - Returns: Random bytes as Data
     /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if random generation fails
     public static func randomBytes(count: Int) throws -> Data {
+        guard count >= 0 else {
+            throw NostrError.cryptographyError(operation: .keyGeneration, reason: "A number of bytes cannot be negative")
+        }
+        guard count > 0 else {
+            return Data()
+        }
+        
         var bytes = Data(count: count)
         let result = bytes.withUnsafeMutableBytes { buffer -> Int32 in
             guard let baseAddress = buffer.baseAddress else {

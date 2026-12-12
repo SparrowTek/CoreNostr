@@ -25,10 +25,23 @@ public struct BIP32: Sendable {
     }
 
     /// Extended key structure
+    ///
+    /// What this type is for is deriving child private keys, which needs the key and
+    /// the chain code and nothing else. It is not a full BIP32 extended key as an
+    /// `xprv` string holds one: see ``fingerprint``.
     public struct ExtendedKey: Sendable {
         public let key: Data
         public let chainCode: Data
         public let depth: UInt8
+        
+        /// The fingerprint of the parent key — **not computed**: every key derived by
+        /// this library carries 0 here.
+        ///
+        /// BIP32 defines it as the first four bytes of RIPEMD-160(SHA-256(parent
+        /// public key)); this package has no RIPEMD-160. Derivation does not use the
+        /// fingerprint, so derived keys are right all the same — but a key serialised
+        /// as `xprv`/`xpub` from these values would not be the one other software
+        /// produces.
         public let fingerprint: UInt32
         public let childNumber: UInt32
 

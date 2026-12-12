@@ -50,28 +50,30 @@ public struct NostrNIP05Identifier: Codable, Hashable, Sendable {
     
     /// Creates a NIP-05 identifier from a string.
     ///
+    /// The text is one name, one `@` and one domain, read without regard to case and to
+    /// space around it. The name is made of the characters NIP-05 allows (`a-z 0-9 - _ .`).
+    /// The domain is a host name and nothing else — no port, no path, no user: the
+    /// identifier decides which host is asked, so nothing in it may steer the request
+    /// anywhere but to that host's well-known address.
+    ///
     /// - Parameter identifier: The identifier string in format "local@domain"
-    /// - Throws: ``NostrError/invalidEvent(reason:)`` if the identifier format is invalid
+    /// - Throws: ``NostrError/invalidNIP05(identifier:reason:)`` if the identifier format is invalid
     public init(identifier: String) throws {
-        let components = identifier.split(separator: "@", maxSplits: 1)
-        guard components.count == 2 else {
+        let parts = identifier
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
             throw NostrError.invalidNIP05(identifier: identifier, reason: "Must be in format 'name@domain.com' or '_@domain.com'")
         }
         
-        let localPart = String(components[0]).lowercased()
-        let domain = String(components[1]).lowercased()
+        let localPart = String(parts[0])
+        let domain = String(parts[1])
         
-        // Validate local part contains only allowed characters
-        let allowedLocalChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-_.")
-        guard localPart.unicodeScalars.allSatisfy({ allowedLocalChars.contains($0) }) else {
+        guard !localPart.isEmpty, localPart.utf8.allSatisfy(Self.isNameCharacter) else {
             throw NostrError.invalidNIP05(identifier: identifier, reason: "Local part contains invalid characters")
         }
-        
-        // Basic domain validation
-        guard !domain.isEmpty,
-              domain.contains("."),
-              !domain.hasPrefix("."),
-              !domain.hasSuffix(".") else {
+        guard Validation.isHostName(domain) else {
             throw NostrError.invalidNIP05(identifier: identifier, reason: "Domain format is invalid")
         }
         
@@ -84,23 +86,53 @@ public struct NostrNIP05Identifier: Codable, Hashable, Sendable {
     /// - Parameters:
     ///   - localPart: The local part (before @)
     ///   - domain: The domain part (after @)
-    /// - Throws: ``NostrError/invalidEvent(reason:)`` if the parts are invalid
+    /// - Throws: ``NostrError/invalidNIP05(identifier:reason:)`` if the parts are invalid
     public init(localPart: String, domain: String) throws {
         try self.init(identifier: "\(localPart)@\(domain)")
     }
     
     /// The well-known URL for this identifier.
     public var wellKnownURL: URL? {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = domain
-        components.path = "/.well-known/nostr.json"
-        components.queryItems = [URLQueryItem(name: "name", value: localPart)]
-        return components.url
+        // Both parts are made of characters that stand for themselves in a URL.
+        URL(string: "https://\(domain)/.well-known/nostr.json?name=\(localPart)")
+    }
+
+    /// The characters NIP-05 allows in a name: `a-z0-9-_.`
+    private static func isNameCharacter(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+             UInt8(ascii: "-"), UInt8(ascii: "_"), UInt8(ascii: "."):
+            true
+        default:
+            false
+        }
+    }
+
+    // MARK: Codable
+
+    private enum CodingKeys: String, CodingKey {
+        case localPart
+        case domain
+    }
+
+    /// Decodes an identifier, holding stored text to the same rules as typed text.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let localPart = try container.decode(String.self, forKey: .localPart)
+        let domain = try container.decode(String.self, forKey: .domain)
+        do {
+            try self.init(localPart: localPart, domain: domain)
+        } catch {
+            throw DecodingError.dataCorruptedError(forKey: .domain, in: container, debugDescription: "Not a NIP-05 identifier")
+        }
     }
 }
 
 /// The response structure from a NIP-05 well-known JSON endpoint.
+///
+/// A domain's document is read for what is usable in it: an entry that is not what NIP-05
+/// describes — a name whose value is no text, a relay list that is no list — is passed
+/// over rather than allowed to make every other name in the document unreadable.
 public struct NostrNIP05Response: Codable, Sendable {
     /// Mapping of names to public keys
     public let names: [String: PublicKey]
@@ -120,37 +152,230 @@ public struct NostrNIP05Response: Codable, Sendable {
     
     /// Gets the public key for a given name.
     ///
+    /// Names are compared without regard to case, as NIP-05 has it. The name as the
+    /// document spells it in lower case comes first; another spelling counts only while
+    /// every such spelling names the same key.
+    ///
     /// - Parameter name: The local part to look up
-    /// - Returns: The public key if found, nil otherwise
+    /// - Returns: The public key in lower-case hex if the document lists one for the name
+    ///   and it is a public key, nil otherwise
     public func publicKey(for name: String) -> PublicKey? {
-        return names[name.lowercased()]
+        let wanted = name.lowercased()
+        let listed: PublicKey?
+        if let exact = names[wanted] {
+            listed = exact
+        } else {
+            let spellings = Set(names.lazy.filter { $0.key.lowercased() == wanted }.map { $0.value.lowercased() })
+            listed = spellings.count == 1 ? spellings.first : nil
+        }
+
+        guard let key = listed?.lowercased(), Validation.isValidPublicKey(key) else { return nil }
+        return key
     }
     
     /// Gets the relay URLs for a given public key.
     ///
     /// - Parameter publicKey: The public key to look up
-    /// - Returns: Array of relay URLs, or empty array if none found
+    /// - Returns: The relay URLs the document lists for the key, without entries that are
+    ///   no relay URLs; an empty array if there are none
     public func relayURLs(for publicKey: PublicKey) -> [String] {
-        return relays?[publicKey] ?? []
+        let wanted = publicKey.lowercased()
+        let listed = relays?[wanted] ?? relays?.first { $0.key.lowercased() == wanted }?.value ?? []
+        return listed.filter(Validation.isValidRelayURL)
+    }
+
+    // MARK: Codable
+
+    private enum CodingKeys: String, CodingKey {
+        case names
+        case relays
+    }
+
+    /// A key of a JSON object whose keys are data: names, public keys.
+    private struct Entry: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+
+        init(stringValue: String) {
+            self.stringValue = stringValue
+        }
+
+        init?(intValue: Int) {
+            nil
+        }
+    }
+
+    /// Decodes a well-known document. `names` has to be there, as an object; within it,
+    /// and in `relays`, what cannot be read is left out.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+
+        let names = try container.nestedContainer(keyedBy: Entry.self, forKey: .names)
+        self.names = names.allKeys.reduce(into: [:]) { result, name in
+            result[name.stringValue] = try? names.decode(String.self, forKey: name)
+        }
+
+        guard let relays = try? container.nestedContainer(keyedBy: Entry.self, forKey: .relays) else {
+            self.relays = nil
+            return
+        }
+        self.relays = relays.allKeys.reduce(into: [:]) { result, key in
+            result[key.stringValue] = relays.lenientList(key, of: String.self)
+        }
     }
 }
+
+// MARK: - Transport
+
+/// Fetches the document a domain publishes for NIP-05.
+///
+/// This is the only part of NIP-05 that touches the network, and so the part an app may
+/// want to supply itself — to send the request through its own HTTP stack, or to answer
+/// from a fixture in a test. ``URLSessionNIP05Transport`` is the one used otherwise.
+///
+/// An implementation has two duties that NIP-05 gives whoever fetches the document:
+/// - it **does not follow redirects** — a redirect would let another host answer for the
+///   domain; the answer has to come from the domain that was asked;
+/// - it does not read without limit: the document comes from whatever domain an account
+///   chose to name in its profile.
+public protocol NIP05Transport: Sendable {
+    /// The body of `https://<domain>/.well-known/nostr.json?name=<name>`.
+    ///
+    /// - Parameters:
+    ///   - domain: The host to ask, as a ``NostrNIP05Identifier`` holds it
+    ///   - name: The local part asked about, as a ``NostrNIP05Identifier`` holds it
+    /// - Returns: The body of a response with status 200
+    /// - Throws: When the domain could not be asked, answered with another status (a
+    ///   redirect included), or sent more than the implementation is willing to read
+    func wellKnown(domain: String, name: String) async throws -> Data
+}
+
+/// The NIP-05 transport on `URLSession`.
+///
+/// Whatever session it is given, each request is sent without cookies and past the cache,
+/// refuses to be redirected, has to be answered in full before the timeout, and is given
+/// up once the body grows past the limit.
+public struct URLSessionNIP05Transport: NIP05Transport {
+    /// The most a well-known document may weigh by default: 256 KB.
+    public static let defaultMaximumBodySize = 256 * 1024
+
+    private let session: URLSession
+    private let timeout: TimeInterval
+    private let maximumBodySize: Int
+
+    /// Creates the transport.
+    ///
+    /// - Parameters:
+    ///   - session: The session to send requests on
+    ///   - timeout: How long a domain has to answer completely, in seconds (1 to 120)
+    ///   - maximumBodySize: The size in bytes past which a document is given up
+    public init(
+        session: URLSession = .shared,
+        timeout: TimeInterval = 10,
+        maximumBodySize: Int = URLSessionNIP05Transport.defaultMaximumBodySize
+    ) {
+        self.session = session
+        self.timeout = timeout.isFinite ? min(max(timeout, 1), 120) : 10
+        self.maximumBodySize = max(0, maximumBodySize)
+    }
+
+    public func wellKnown(domain: String, name: String) async throws -> Data {
+        // The address is built from an identifier, never from the text as given: what is
+        // no host name and no NIP-05 name does not reach the URL.
+        let identifier = try NostrNIP05Identifier(localPart: name, domain: domain)
+        guard let url = identifier.wellKnownURL else {
+            throw NostrError.invalidURI(uri: identifier.identifier, reason: "Failed to construct well-known URL")
+        }
+
+        // The request's own timeout only limits the silence between two packets; a host
+        // that keeps sending a little would be read for as long as it liked.
+        return try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask { [timeout] in
+                try await Task.sleep(for: .seconds(timeout))
+                throw NostrError.timeout(operation: "NIP-05 lookup", duration: timeout)
+            }
+            group.addTask {
+                try await body(at: url)
+            }
+            defer { group.cancelAll() }
+
+            guard let body = try await group.next() else {
+                throw NostrError.timeout(operation: "NIP-05 lookup", duration: timeout)
+            }
+            return body
+        }
+    }
+
+    private func body(at url: URL) async throws -> Data {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpShouldHandleCookies = false
+
+        let (bytes, response) = try await session.bytes(for: request, delegate: RedirectRefuser())
+
+        guard let status = (response as? HTTPURLResponse)?.statusCode else {
+            throw NostrError.networkError(operation: .receive, reason: "The well-known endpoint did not answer over HTTP")
+        }
+        guard status == 200 else {
+            throw NostrError.networkError(
+                operation: .receive,
+                reason: (300..<400).contains(status)
+                    ? "Redirects not allowed for well-known endpoints per NIP-05"
+                    : "HTTP error \(status) from well-known endpoint"
+            )
+        }
+
+        let tooLarge = NostrError.networkError(
+            operation: .receive,
+            reason: "The well-known document is larger than \(maximumBodySize) bytes"
+        )
+        guard response.expectedContentLength <= Int64(maximumBodySize) else { throw tooLarge }
+
+        var body = Data()
+        for try await byte in bytes {
+            guard body.count < maximumBodySize else { throw tooLarge }
+            body.append(byte)
+        }
+        return body
+    }
+}
+
+/// NIP-05 has the document served without a redirect, and has whoever fetches it ignore
+/// one. Answering a redirect with "no request" makes the redirect itself the response.
+private final class RedirectRefuser: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        nil
+    }
+}
+
+// MARK: - Verifier
 
 /// A verifier for NIP-05 identifiers.
 ///
 /// This class handles the verification process of NIP-05 identifiers by fetching
 /// the well-known JSON endpoint and validating the mapping.
 public final class NostrNIP05Verifier: Sendable {
-    private let urlSession: URLSession
-    private let timeout: TimeInterval
+    private let transport: any NIP05Transport
+
+    /// Creates a verifier that fetches documents through a transport of the caller's.
+    ///
+    /// - Parameter transport: What fetches the well-known document
+    public init(transport: any NIP05Transport) {
+        self.transport = transport
+    }
     
-    /// Creates a new NIP-05 verifier.
+    /// Creates a new NIP-05 verifier on ``URLSessionNIP05Transport``.
     ///
     /// - Parameters:
     ///   - urlSession: The URL session to use for requests (defaults to shared)
     ///   - timeout: Request timeout in seconds (defaults to 10)
-    public init(urlSession: URLSession = .shared, timeout: TimeInterval = 10) {
-        self.urlSession = urlSession
-        self.timeout = timeout
+    public convenience init(urlSession: URLSession = .shared, timeout: TimeInterval = 10) {
+        self.init(transport: URLSessionNIP05Transport(session: urlSession, timeout: timeout))
     }
     
     /// Verifies a NIP-05 identifier against a public key.
@@ -165,7 +390,7 @@ public final class NostrNIP05Verifier: Sendable {
     /// - Throws: Network or parsing errors
     public func verify(identifier: NostrNIP05Identifier, publicKey: PublicKey) async throws -> Bool {
         let response = try await fetchWellKnownResponse(for: identifier)
-        return response.publicKey(for: identifier.localPart) == publicKey
+        return response.publicKey(for: identifier.localPart) == publicKey.lowercased()
     }
     
     /// Discovers a public key from a NIP-05 identifier.
@@ -187,34 +412,11 @@ public final class NostrNIP05Verifier: Sendable {
     /// - Returns: The parsed well-known response
     /// - Throws: Network or parsing errors
     public func fetchWellKnownResponse(for identifier: NostrNIP05Identifier) async throws -> NostrNIP05Response {
-        guard let url = identifier.wellKnownURL else {
-            throw NostrError.invalidURI(uri: identifier.identifier, reason: "Failed to construct well-known URL")
-        }
-        
-        var request = URLRequest(url: url)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("*", forHTTPHeaderField: "Access-Control-Allow-Origin")
-        request.timeoutInterval = timeout
-        
-        let (data, response) = try await urlSession.data(for: request)
-        
-        // Check for HTTP errors
-        if let httpResponse = response as? HTTPURLResponse {
-            guard httpResponse.statusCode == 200 else {
-                throw NostrError.networkError(operation: .receive, reason: "HTTP error \(httpResponse.statusCode) from well-known endpoint")
-            }
-            
-            // Security constraint: no redirects allowed
-            if httpResponse.url != url {
-                throw NostrError.networkError(operation: .receive, reason: "Redirects not allowed for well-known endpoints per NIP-05")
-            }
-        }
-        
-        // Parse JSON response
+        let data = try await transport.wellKnown(domain: identifier.domain, name: identifier.localPart)
         do {
             return try JSONDecoder().decode(NostrNIP05Response.self, from: data)
         } catch {
-            throw NostrError.serializationError(type: "NIP-05 well-known response", reason: "Failed to parse JSON: \(error.localizedDescription)")
+            throw NostrError.serializationError(type: "NIP-05 well-known response", reason: "The document is not what NIP-05 describes")
         }
     }
 }

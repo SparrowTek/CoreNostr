@@ -115,7 +115,6 @@ public extension CoreNostr {
         return try keyPair.signEvent(event)
     }
     
-    /// Create an authentication response for a challenge
     /// The kind 22242 event that answers a relay's challenge, as a template for a
     /// ``NostrSigner``.
     ///
@@ -137,6 +136,7 @@ public extension CoreNostr {
         )
     }
     
+    /// Create an authentication response for a challenge
     static func authenticate(
         challenge: AuthChallenge,
         keyPair: KeyPair

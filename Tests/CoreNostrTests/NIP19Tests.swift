@@ -224,7 +224,7 @@ struct NIP19Tests {
         var tlv = Data()
         tlv.append(2) // author type
         tlv.append(32) // length
-        tlv.append(contentsOf: Data(hex: author)!)
+        tlv.append(contentsOf: try #require(Data(hex: author)))
 
         let bech = try Bech32.encode(hrp: "nevent", data: tlv)
 
@@ -441,19 +441,10 @@ struct NIP19Tests {
             _ = try Bech32Entity.npub("xyz0000000000000000000000000000000000000000000000000000000000000").encoded
         }
         
-        // Wrong length (not 64 chars) - bech32 encoding will work but it's not a valid public key
-        // Let's check if it encodes and what we get back
-        let shortHex = "3bf0c63fcb93463407af97a5e5ee64fa"
-        do {
-            let encoded = try Bech32Entity.npub(shortHex).encoded
-            // If it succeeds, verify it round-trips correctly
-            let decoded = try Bech32Entity(from: encoded)
-            if case .npub(let decodedHex) = decoded {
-                #expect(decodedHex.lowercased() == shortHex.lowercased())
-            }
-        } catch {
-            // If it fails, that's also acceptable - public key validation might happen at encode time
-            #expect(error is NostrError)
+        // Wrong length: sixteen bytes are no public key, and would encode to an npub
+        // that nothing — this library included — reads back.
+        #expect(throws: NostrError.self) {
+            _ = try Bech32Entity.npub("3bf0c63fcb93463407af97a5e5ee64fa").encoded
         }
         
         // Odd length hex - This should fail as hex must be even length
@@ -482,7 +473,7 @@ struct NIP19Tests {
     }
     
     
-    @Test("Maximum length stress test", .disabled("Crashes with SIGTRAP — bech32 encode/decode cannot handle large naddr payloads"))
+    @Test("Maximum length stress test")
     func testMaximumLengthHandling() throws {
         // Create naddr with maximum reasonable data
         let identifier = String(repeating: "x", count: 200)

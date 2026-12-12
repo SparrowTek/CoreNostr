@@ -29,10 +29,13 @@ public struct CoreNostr {
     /// event `created_at` within a plausible window so observers can't
     /// correlate sender/recipient/timing by matching exact timestamps.
     ///
-    /// - Parameter window: Maximum lookback in seconds (default: 2 days)
+    /// - Parameter window: Maximum lookback in seconds (default: 2 days). A window
+    ///   that is no length of time — negative, or not a finite number — is none: the
+    ///   result is now.
     /// - Returns: `Date` between `now - window` and `now`
     public static func randomizedPastTimestamp(window: TimeInterval = 2 * 24 * 60 * 60) -> Date {
-        Date().addingTimeInterval(-TimeInterval.random(in: 0...window))
+        guard window.isFinite, window > 0 else { return Date() }
+        return Date().addingTimeInterval(-TimeInterval.random(in: 0...window))
     }
 
     /// Creates a new random key pair.
@@ -102,7 +105,7 @@ public struct CoreNostr {
     ///   - replyTo: Optional event ID this note is replying to
     ///   - mentionedUsers: Optional array of user public keys to mention
     /// - Returns: A signed text note event
-    /// - Throws: ``NostrError/cryptographyError(_:)`` if signing fails
+    /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if signing fails
     public static func createTextNote(
         keyPair: KeyPair,
         content: String,
@@ -242,6 +245,8 @@ public struct CoreNostr {
     /// - Parameters:
     ///   - keyPair: The key pair to sign the event with
     ///   - eventId: The ID of the event being attested
+    ///   - eventKind: The kind of the event being attested, for the `k` tag,
+    ///     where it is known
     ///   - relayURL: Optional relay URL where the attested event can be found
     ///   - otsData: The raw OTS file data containing the Bitcoin attestation
     /// - Returns: A signed OpenTimestamps attestation event
@@ -249,10 +254,11 @@ public struct CoreNostr {
     public static func createOpenTimestampsEvent(
         keyPair: KeyPair,
         eventId: EventID,
+        eventKind: Int? = nil,
         relayURL: String? = nil,
         otsData: Data
     ) throws -> NostrEvent {
-        let attestation = NostrOpenTimestamps(eventId: eventId, relayURL: relayURL, otsData: otsData)
+        let attestation = NostrOpenTimestamps(eventId: eventId, eventKind: eventKind, relayURL: relayURL, otsData: otsData)
         let event = attestation.createEvent(pubkey: keyPair.publicKey)
         return try keyPair.signEvent(event)
     }
@@ -264,19 +270,23 @@ public struct CoreNostr {
     /// - Parameters:
     ///   - keyPair: The key pair to sign the event with
     ///   - eventId: The ID of the event being attested
+    ///   - eventKind: The kind of the event being attested, for the `k` tag,
+    ///     where it is known
     ///   - relayURL: Optional relay URL where the attested event can be found
     ///   - base64OTSData: The base64-encoded OTS file data
     /// - Returns: A signed OpenTimestamps attestation event
-    /// - Throws: ``NostrError/invalidEvent(reason:)`` if base64 data is invalid
+    /// - Throws: ``NostrError/validationError(field:reason:)`` if base64 data is invalid
     /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if signing fails
     public static func createOpenTimestampsEventFromBase64(
         keyPair: KeyPair,
         eventId: EventID,
+        eventKind: Int? = nil,
         relayURL: String? = nil,
         base64OTSData: String
     ) throws -> NostrEvent {
         guard let attestation = NostrOpenTimestamps.fromBase64(
             eventId: eventId,
+            eventKind: eventKind,
             relayURL: relayURL,
             base64OTSData: base64OTSData
         ) else {

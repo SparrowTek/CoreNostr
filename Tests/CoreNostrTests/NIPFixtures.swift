@@ -72,7 +72,7 @@ struct NIPFixtures {
         )
         
         // Verify payload structure
-        let payloadData = Data(base64Encoded: encrypted)!
+        let payloadData = try #require(Data(base64Encoded: encrypted))
         
         // Version byte should be 0x02
         #expect(payloadData[0] == 0x02)

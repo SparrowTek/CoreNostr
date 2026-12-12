@@ -52,24 +52,45 @@ public enum NIP18 {
         )
     }
 
-    /// The `q` tag that marks a note as quoting `event`: `["q", <id>, <relay>, <pubkey>]`.
+    /// The `q` tag that marks a note as quoting `event`.
+    ///
+    /// An event is quoted by its id: `["q", <id>, <relay>, <pubkey>]`. An addressable event
+    /// — an article, say — is quoted by its address, which names its author itself and
+    /// stays good when the event is edited: `["q", <kind:pubkey:d>, <relay>]`, the relay
+    /// left out when none is known.
     ///
     /// The tag keeps a quote out of the quoted note's replies and lets relays find and count
     /// quotes.
     public static func quoteTag(for event: NostrEvent, relayHint: String? = nil) -> [String] {
-        ["q", event.id, relayHint ?? "", event.pubkey]
+        if event.isAddressable, let coordinate = event.coordinate {
+            return relayHint.map { ["q", coordinate, $0] } ?? ["q", coordinate]
+        }
+        return ["q", event.id, relayHint ?? "", event.pubkey]
     }
 
-    /// The `nostr:nevent1…` reference a quoting note must carry in its content.
+    /// The reference a quoting note must carry in its content: `nostr:nevent1…`, or
+    /// `nostr:naddr1…` for an addressable event, which is quoted by its address.
     ///
     /// - Parameters:
     ///   - event: The quoted event
     ///   - relayHints: Relays the event can be fetched from
     /// - Returns: The reference, or nil if the event's id or author is not valid hex
     public static func quoteReference(for event: NostrEvent, relayHints: [String] = []) -> String? {
+        let relays = relayHints.isEmpty ? nil : relayHints
+
+        if event.isAddressable {
+            guard let naddr = try? NAddr(
+                identifier: event.identifier ?? "",
+                pubkey: event.pubkey,
+                kind: event.kind,
+                relays: relays
+            ), let encoded = try? Bech32Entity.naddr(naddr).encoded else { return nil }
+            return "nostr:" + encoded
+        }
+
         guard let nevent = try? NEvent(
             eventId: event.id,
-            relays: relayHints.isEmpty ? nil : relayHints,
+            relays: relays,
             author: event.pubkey,
             kind: event.kind
         ), let encoded = try? Bech32Entity.nevent(nevent).encoded else { return nil }

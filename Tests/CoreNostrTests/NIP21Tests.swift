@@ -115,7 +115,7 @@ struct NIP21Tests {
         }
     }
     
-    @Test("Parse naddr URI", .disabled("Related to NIP19 naddr issue"))
+    @Test("Parse naddr URI")
     func testParseNaddrURI() throws {
         let addr = try NAddr(
             identifier: "1700847963",
@@ -176,7 +176,7 @@ struct NIP21Tests {
         #expect(uri.bech32String == npub)
     }
     
-    @Test("Convenience extensions", .disabled("Related to NIP19 encoding issues"))
+    @Test("Convenience extensions")
     func testConvenienceExtensions() throws {
         // Test PublicKey builder
         let pubkey: PublicKey = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
@@ -244,20 +244,20 @@ struct NIP21Tests {
         let eventId = "d1b3f0c8a2e5d7f9b1c3e5a7d9f1b3c5e7a9d1f3b5c7e9a1d3f5b7c9e1a3d5f7"
         
         // npub round-trip
-        let npubURI = NostrURIBuilder.fromPublicKey(pubkey)!
+        let npubURI = try #require(NostrURIBuilder.fromPublicKey(pubkey))
         let npubString = npubURI.uriString
         let parsedNpub = NostrURI(from: npubString)
         #expect(parsedNpub == npubURI)
         
         // note round-trip
-        let noteURI = NostrURIBuilder.fromEventID(eventId)!
+        let noteURI = try #require(NostrURIBuilder.fromEventID(eventId))
         let noteString = noteURI.uriString
         let parsedNote = NostrURI(from: noteString)
         #expect(parsedNote == noteURI)
         
         // Complex nprofile round-trip
         let profile = try NProfile(pubkey: pubkey, relays: ["wss://relay1.com", "wss://relay2.com"])
-        let profileURI = profile.nostrURI!
+        let profileURI = try #require(profile.nostrURI)
         let profileString = profileURI.uriString
         let parsedProfile = NostrURI(from: profileString)
         #expect(parsedProfile == profileURI)
@@ -290,5 +290,43 @@ struct NIP21Tests {
         // All should parse to the same URI
         #expect(uri1 == uri2)
         #expect(uri2 == uri3)
+    }
+
+    // MARK: - Case
+
+    @Test("The scheme may be written in any case", arguments: ["nostr:", "NOSTR:", "Nostr:", "web+NOSTR:", "nostr://", "NoStR://"])
+    func schemeCase(prefix: String) {
+        let npub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+        #expect(NostrURI(from: prefix + npub) == .profile(npub))
+    }
+
+    @Test("An entity all in upper case is the same entity, kept in lower case")
+    func upperCaseEntity() {
+        let npub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+        let uri = NostrURI(from: "nostr:" + npub.uppercased())
+
+        #expect(uri == .profile(npub))
+        #expect(uri?.uriString == "nostr:" + npub)
+        #expect(uri?.bech32String == npub)
+    }
+
+    @Test("An entity in mixed case is no entity")
+    func mixedCaseEntity() {
+        #expect(NostrURI(from: "nostr:Npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg") == nil)
+        #expect(NostrURI(from: "nostr:npub10ELFCS4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg") == nil)
+    }
+
+    @Test("No URI is built for a key or an id that is not 32 bytes")
+    func builderRefusesWrongSizes() {
+        #expect(NostrURIBuilder.fromPublicKey("3bf0c63fcb93463407af97a5e5ee64fa") == nil)
+        #expect(NostrURIBuilder.fromEventID("") == nil)
+        #expect(NostrURIBuilder.fromEventID(String(repeating: "ab", count: 33)) == nil)
+        #expect(NostrURIBuilder.fromPublicKey(String(repeating: "ab", count: 32)) != nil)
+    }
+
+    @Test("A private key is never a link")
+    func privateKeyIsNoLink() {
+        #expect(NostrURI(from: "nostr:nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5") == nil)
+        #expect(NostrURI(from: "NSEC1VL029MGPSPEDVA04G90VLTKH6FVH240ZQTV9K0T9AF8935KE9LAQSNLFE5") == nil)
     }
 }

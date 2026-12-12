@@ -243,8 +243,74 @@ struct NIP17Tests {
         
         #expect(filter.kinds == [EventKind.giftWrap])
         #expect(filter.p == [aliceKeyPair.publicKey])
-        #expect(filter.since == 1234567890)
+        // Two days earlier than asked: that is how far back a wrap's timestamp may lie.
+        #expect(filter.since == Int64(1_234_395_090))
         #expect(filter.limit == 50)
+    }
+    
+    @Test("Asking for messages since a moment finds the wraps written after it")
+    func testGiftWrapFilterAllowsForBackdating() throws {
+        let asked = Date().addingTimeInterval(-60)
+        let filter = Filter.giftWrappedDMs(recipient: bobKeyPair.publicKey, since: asked.unixSeconds)
+        
+        // Each wrap is stamped somewhere in the two days before now. All of them are
+        // wraps of a message written after `asked`, and all have to match.
+        for _ in 0..<50 {
+            let wraps = try NIP17.createDirectMessage(content: "now", senderKeyPair: aliceKeyPair, recipientPublicKeys: [bobKeyPair.publicKey])
+            let forBob = try #require(wraps.first)
+            #expect(filter.matches(forBob))
+        }
+        
+        #expect(NIP59.timestampWindow == 172_800)
+        #expect(Filter.giftWrappedDMs(recipient: bobKeyPair.publicKey).since == nil)
+        #expect(Filter.giftWrappedDMs(recipient: bobKeyPair.publicKey, since: 100).since == 0)
+        #expect(Filter.giftWrappedDMs(recipient: bobKeyPair.publicKey, since: .min).since == 0)
+    }
+    
+    @Test("A wrap is opened only by the one it is for, and only as what it is")
+    func testWrapsForOthersAndOfOtherKinds() throws {
+        let wraps = try NIP17.createDirectMessage(content: "for Bob", senderKeyPair: aliceKeyPair, recipientPublicKeys: [bobKeyPair.publicKey])
+        let forBob = try #require(wraps.first)
+        #expect(try NIP17.receiveDirectMessage(forBob, recipientKeyPair: bobKeyPair).message.content == "for Bob")
+        
+        // Charlie holds the event — relays hand it to anyone — and not the key.
+        #expect(throws: (any Error).self) {
+            try NIP59.unwrapGift(forBob, recipientKeyPair: charlieKeyPair)
+        }
+        #expect(throws: (any Error).self) {
+            try NIP17.receiveDirectMessage(forBob, recipientKeyPair: charlieKeyPair)
+        }
+        
+        // The same content in an event of another kind is no gift wrap.
+        let note = NostrEvent(unvalidatedId: forBob.id, pubkey: forBob.pubkey, createdAt: forBob.createdAt, kind: 1, tags: forBob.tags, content: forBob.content, sig: forBob.sig)
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.unwrapGift(note, recipientKeyPair: bobKeyPair)
+        }
+        
+        // A signed note by Alice is no seal, whatever it holds.
+        let notASeal = try aliceKeyPair.signEvent(NostrEvent(pubkey: aliceKeyPair.publicKey, kind: 1, content: "plain"))
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.openSeal(notASeal, recipientKeyPair: bobKeyPair)
+        }
+        let wrappedNote = try NIP59.createGiftWrap(seal: notASeal, recipientPublicKey: bobKeyPair.publicKey)
+        #expect(throws: NIP59.GiftWrapError.self) {
+            try NIP59.unwrapGift(wrappedNote, recipientKeyPair: bobKeyPair)
+        }
+    }
+    
+    @Test("A wrap whose content was altered on the way does not open")
+    func testAlteredWrap() throws {
+        let wraps = try NIP17.createDirectMessage(content: "intact", senderKeyPair: aliceKeyPair, recipientPublicKeys: [bobKeyPair.publicKey])
+        let forBob = try #require(wraps.first)
+        
+        var bytes = try #require(Data(base64Encoded: forBob.content))
+        let middle = bytes.count / 2
+        bytes[middle] ^= 0x01
+        let altered = NostrEvent(unvalidatedId: forBob.id, pubkey: forBob.pubkey, createdAt: forBob.createdAt, kind: forBob.kind, tags: forBob.tags, content: bytes.base64EncodedString(), sig: forBob.sig)
+        
+        #expect(throws: (any Error).self) {
+            try NIP59.unwrapGift(altered, recipientKeyPair: bobKeyPair)
+        }
     }
     
     @Test("Filter for DM inbox preferences")
@@ -266,11 +332,11 @@ struct NIP17Tests {
             recipientPublicKeys: [bobKeyPair.publicKey]
         )
         
-        let bobsWrap = giftWraps.first { wrap in
+        let bobsWrap = try #require(giftWraps.first { wrap in
             wrap.tags.contains { tag in
                 tag.count >= 2 && tag[0] == "p" && tag[1] == bobKeyPair.publicKey
             }
-        }!
+        })
         
         // Normal receive should work
         let (_, senderPubkey) = try NIP17.receiveDirectMessage(
@@ -337,7 +403,7 @@ struct NIP17Tests {
             subject: "Catching up"
         )
         
-        let bobsWrap1 = message1Wraps.first { $0.tags.contains { $0.count >= 2 && $0[0] == "p" && $0[1] == bobKeyPair.publicKey } }!
+        let bobsWrap1 = try #require(message1Wraps.first { $0.tags.contains { $0.count >= 2 && $0[0] == "p" && $0[1] == bobKeyPair.publicKey } })
         let (message1, _) = try NIP17.receiveDirectMessage(bobsWrap1, recipientKeyPair: bobKeyPair)
         
         // Extract event ID for reply (in real implementation, would calculate proper ID)
@@ -351,7 +417,7 @@ struct NIP17Tests {
             replyTo: message1Id
         )
         
-        let alicesWrap2 = message2Wraps.first { $0.tags.contains { $0.count >= 2 && $0[0] == "p" && $0[1] == aliceKeyPair.publicKey } }!
+        let alicesWrap2 = try #require(message2Wraps.first { $0.tags.contains { $0.count >= 2 && $0[0] == "p" && $0[1] == aliceKeyPair.publicKey } })
         let (message2, _) = try NIP17.receiveDirectMessage(alicesWrap2, recipientKeyPair: aliceKeyPair)
         
         // Verify conversation structure

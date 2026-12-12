@@ -452,11 +452,11 @@ public enum NIP46 {
         public let tags: [[String]]
         public let created_at: Int64
         
-        public init(kind: Int, content: String, tags: [[String]], createdAt: Date = Date()) {
+        public init(kind: Int, content: String, tags: [[String]] = [], createdAt: Date = Date()) {
             self.kind = kind
             self.content = content
             self.tags = tags
-            self.created_at = Int64(createdAt.timeIntervalSince1970)
+            self.created_at = createdAt.unixSeconds
         }
         
         /// Creates from a NostrEvent (strips id, pubkey, sig).
@@ -603,7 +603,8 @@ public enum NIP46 {
     /// - Parameters:
     ///   - request: The request to send
     ///   - signerPubkey: The remote signer's public key
-    ///   - clientSecret: The client's private key for encryption
+    ///   - clientKeyPair: The client's key pair: the request is encrypted
+    ///     and signed with it
     /// - Returns: A signed NostrEvent ready to publish
     public static func createRequestEvent(
         request: Request,

@@ -176,7 +176,7 @@ struct NIP44Tests {
         )
         
         // Decode, modify, and re-encode
-        var data = Data(base64Encoded: encrypted)!
+        var data = try #require(Data(base64Encoded: encrypted))
         data[50] ^= 0xFF  // Flip some bits
         let modifiedPayload = data.base64EncodedString()
         
@@ -355,7 +355,7 @@ struct NIP44Tests {
             )
             
             // Verify we can decrypt our own encryption
-            let payloadData = Data(base64Encoded: encrypted)!
+            let payloadData = try #require(Data(base64Encoded: encrypted))
             
             // Validate structure: version + nonce + ciphertext + hmac
             #expect(payloadData.first == 0x02)
@@ -447,7 +447,7 @@ struct NIP44Tests {
         )
         
         // Decode the payload
-        var data = Data(base64Encoded: encrypted)!
+        var data = try #require(Data(base64Encoded: encrypted))
         
         // Verify version byte is 0x02
         #expect(data[0] == 0x02)
@@ -478,7 +478,7 @@ struct NIP44Tests {
                 recipientPublicKey: bobKeyPair.publicKey
             )
             
-            let data = Data(base64Encoded: encrypted)!
+            let data = try #require(Data(base64Encoded: encrypted))
             // Nonce is at position 1...33 (32 bytes after version byte)
             let nonce = data[1..<33]
             
@@ -501,7 +501,7 @@ struct NIP44Tests {
             recipientPublicKey: bobKeyPair.publicKey
         )
         
-        var data = Data(base64Encoded: encrypted)!
+        var data = try #require(Data(base64Encoded: encrypted))
         
         // HMAC is last 32 bytes
         let hmacStart = data.count - 32
@@ -571,7 +571,7 @@ struct NIP44Tests {
             recipientPublicKey: bobKeyPair.publicKey
         )
         
-        let data = Data(base64Encoded: encrypted)!
+        let data = try #require(Data(base64Encoded: encrypted))
         
         // Verify structure:
         // 1 byte version + 32 bytes nonce + ciphertext + 32 bytes MAC

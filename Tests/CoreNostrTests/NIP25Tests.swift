@@ -106,7 +106,7 @@ struct NIP25Tests {
     
     @Test("Create custom emoji reaction")
     func testCreateCustomEmojiReaction() throws {
-        let emojiURL = URL(string: "https://example.com/emoji/custom.png")!
+        let emojiURL = try #require(URL(string: "https://example.com/emoji/custom.png"))
         let event = try CoreNostr.createReaction(
             to: eventId,
             eventPubkey: eventPubkey,
@@ -131,20 +131,55 @@ struct NIP25Tests {
         let event = try CoreNostr.createReaction(
             to: eventId,
             eventPubkey: eventPubkey,
+            eventKind: .textNote,
             reaction: .plus,
             relayHint: relayHint,
             keyPair: keyPair
         )
         
-        // Verify relay hint in e tag
-        let eTags = event.tags.filter { $0[0] == "e" }
-        #expect(eTags[0].count == 3)
-        #expect(eTags[0][2] == relayHint)
+        // The tags of NIP-25's own example: relay and author as hints in `e`, relay in `p`.
+        #expect(event.tags == [
+            ["e", eventId, relayHint, eventPubkey],
+            ["p", eventPubkey, relayHint],
+            ["k", "1"]
+        ])
+    }
+
+    @Test("Without a relay hint the author is still named in the e tag")
+    func testCreateReactionWithoutRelayHint() throws {
+        let event = try CoreNostr.createReaction(to: eventId, eventPubkey: eventPubkey, reaction: .plus, keyPair: keyPair)
+
+        #expect(event.tags == [["e", eventId, "", eventPubkey], ["p", eventPubkey]])
+    }
+
+    @Test("A reaction to an addressable event carries its address as well")
+    func testCreateReactionToAddressableEvent() throws {
+        let coordinate = "30023:\(eventPubkey):article"
+        let event = try CoreNostr.createReaction(
+            to: eventId,
+            eventPubkey: eventPubkey,
+            eventCoordinate: coordinate,
+            eventKind: .longFormContent,
+            reaction: .plus,
+            relayHint: "wss://relay.example.com",
+            keyPair: keyPair
+        )
+
+        #expect(event.tags == [
+            ["e", eventId, "wss://relay.example.com", eventPubkey],
+            ["a", coordinate, "wss://relay.example.com", eventPubkey],
+            ["p", eventPubkey, "wss://relay.example.com"],
+            ["k", "30023"]
+        ])
+
+        let reaction = try #require(event.parseReaction())
+        #expect(reaction.eventCoordinate == coordinate)
+        #expect(reaction.eventKind == .longFormContent)
     }
     
     @Test("Create website reaction")
     func testCreateWebsiteReaction() throws {
-        let url = URL(string: "https://example.com/page")!
+        let url = try #require(URL(string: "https://example.com/page"))
         let event = try CoreNostr.createWebsiteReaction(
             to: url,
             reaction: .plus,
@@ -154,10 +189,8 @@ struct NIP25Tests {
         #expect(event.kind == EventKind.websiteReaction.rawValue)
         #expect(event.content == "+")
         
-        // Verify r tag
-        let rTags = event.tags.filter { $0[0] == "r" }
-        #expect(rTags.count == 1)
-        #expect(rTags[0][1] == "https://example.com/page")
+        // The page is named as NIP-73 names external content
+        #expect(event.tags == [["k", "web"], ["i", "https://example.com/page"]])
     }
     
     @Test("Parse reaction event")
@@ -182,7 +215,7 @@ struct NIP25Tests {
     
     @Test("Parse custom emoji reaction")
     func testParseCustomEmojiReaction() throws {
-        let emojiURL = URL(string: "https://example.com/emoji/heart.png")!
+        let emojiURL = try #require(URL(string: "https://example.com/emoji/heart.png"))
         let event = try CoreNostr.createReaction(
             to: eventId,
             eventPubkey: eventPubkey,
@@ -199,7 +232,7 @@ struct NIP25Tests {
     
     @Test("Parse website reaction")
     func testParseWebsiteReaction() throws {
-        let url = URL(string: "https://example.com/page")!
+        let url = try #require(URL(string: "https://example.com/page"))
         let event = try CoreNostr.createWebsiteReaction(
             to: url,
             reaction: .emoji("👍"),
@@ -215,34 +248,34 @@ struct NIP25Tests {
     @Test("URL normalization")
     func testURLNormalization() throws {
         // Test trailing slash removal
-        let url1 = URL(string: "https://example.com/page/")!
+        let url1 = try #require(URL(string: "https://example.com/page/"))
         let event1 = try CoreNostr.createWebsiteReaction(
             to: url1,
             reaction: .plus,
             keyPair: keyPair
         )
-        let rTag1 = event1.tags.first { $0[0] == "r" }
-        #expect(rTag1?[1] == "https://example.com/page")
+        let iTag1 = event1.tags.first { $0[0] == "i" }
+        #expect(iTag1?[1] == "https://example.com/page")
         
         // Test fragment removal
-        let url2 = URL(string: "https://example.com/page#section")!
+        let url2 = try #require(URL(string: "https://example.com/page#section"))
         let event2 = try CoreNostr.createWebsiteReaction(
             to: url2,
             reaction: .plus,
             keyPair: keyPair
         )
-        let rTag2 = event2.tags.first { $0[0] == "r" }
-        #expect(rTag2?[1] == "https://example.com/page")
+        let iTag2 = event2.tags.first { $0[0] == "i" }
+        #expect(iTag2?[1] == "https://example.com/page")
         
         // Test case normalization
-        let url3 = URL(string: "HTTPS://EXAMPLE.COM/page")!
+        let url3 = try #require(URL(string: "HTTPS://EXAMPLE.COM/page"))
         let event3 = try CoreNostr.createWebsiteReaction(
             to: url3,
             reaction: .plus,
             keyPair: keyPair
         )
-        let rTag3 = event3.tags.first { $0[0] == "r" }
-        #expect(rTag3?[1] == "https://example.com/page")
+        let iTag3 = event3.tags.first { $0[0] == "i" }
+        #expect(iTag3?[1] == "https://example.com/page")
     }
     
     @Test("Invalid reaction parsing returns nil")
@@ -285,7 +318,105 @@ struct NIP25Tests {
     func testWebsiteReactionToSchemelessURL(address: String) throws {
         let url = try #require(URL(string: address))
 
-        let event = try CoreNostr.createWebsiteReaction(to: url, reaction: .plus, keyPair: keyPair)
-        #expect(event.tags.contains { $0.first == "r" })
+        // Nothing a browser could be sent to: refused, and without a crash.
+        #expect(throws: NostrError.self) {
+            try CoreNostr.createWebsiteReaction(to: url, reaction: .plus, keyPair: keyPair)
+        }
+    }
+
+    @Test("What is no web address is no page to react to", arguments: [
+        "ftp://example.com/file", "mailto:bob@example.com", "nostr:npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg", "https:///path"
+    ])
+    func testWebsiteReactionToOtherSchemes(address: String) throws {
+        let url = try #require(URL(string: address))
+
+        #expect(throws: NostrError.self) {
+            try CoreNostr.createWebsiteReaction(to: url, reaction: .plus, keyPair: keyPair)
+        }
+    }
+
+    @Test("A website reaction written with an r tag, as this library used to, is still read")
+    func testLegacyWebsiteReaction() throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.websiteReaction.rawValue,
+            tags: [["r", "https://example.com/page"]],
+            content: "+"
+        )
+
+        #expect(event.parseWebsiteReaction()?.url.absoluteString == "https://example.com/page")
+    }
+
+    @Test("The i tag counts before an r tag, and other external content is no page")
+    func testWebsiteReactionTagPrecedence() throws {
+        let both = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.websiteReaction.rawValue,
+            tags: [["r", "https://example.com/old"], ["k", "web"], ["i", "https://example.com/new"]],
+            content: "⭐"
+        )
+        #expect(both.parseWebsiteReaction()?.url.absoluteString == "https://example.com/new")
+
+        // NIP-25's podcast example: external content, but not a page.
+        let podcast = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.websiteReaction.rawValue,
+            tags: [["k", "podcast:guid"], ["i", "podcast:guid:917393e3-1b1e-5cef-ace4-edaa54e1f810", "https://fountain.fm/show/QRT0l2EfrKXNGDlRrmjL"]],
+            content: "+"
+        )
+        #expect(podcast.parseWebsiteReaction() == nil)
+    }
+
+    // MARK: - Reactions that say less than they should
+
+    @Test("A reaction without a p tag is still a reaction")
+    func testReactionWithoutAuthor() throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.reaction.rawValue,
+            tags: [["e", eventId]],
+            content: "+"
+        )
+
+        let reaction = try #require(event.parseReaction())
+        #expect(reaction.eventId == eventId)
+        #expect(reaction.eventPubkey == nil)
+        #expect(reaction.relayHint == nil)
+        #expect(reaction.reaction == .plus)
+    }
+
+    @Test("Without a p tag the author is taken from the hint in the e tag")
+    func testReactionAuthorFromHint() throws {
+        let event = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.reaction.rawValue,
+            tags: [["e", eventId, "", eventPubkey]],
+            content: "+"
+        )
+
+        let reaction = try #require(event.parseReaction())
+        #expect(reaction.eventPubkey == eventPubkey)
+        #expect(reaction.relayHint == nil)
+    }
+
+    @Test("A p tag counts before the hint, and a hint that is no key is no author")
+    func testReactionAuthorPrecedence() throws {
+        let other = String(repeating: "cd", count: 32)
+        let withBoth = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.reaction.rawValue,
+            tags: [["e", eventId, "wss://relay.example.com", other], ["p", eventPubkey]],
+            content: "+"
+        )
+        #expect(withBoth.parseReaction()?.eventPubkey == eventPubkey)
+        #expect(withBoth.parseReaction()?.relayHint == "wss://relay.example.com")
+
+        let withMarker = NostrEvent(
+            pubkey: keyPair.publicKey,
+            kind: EventKind.reaction.rawValue,
+            tags: [["e", eventId, "", "reply"]],
+            content: "+"
+        )
+        #expect(withMarker.parseReaction()?.eventPubkey == nil)
     }
 }
