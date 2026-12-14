@@ -12,6 +12,10 @@ import Combine
 /// Messages sent from clients to relays.
 /// 
 /// These messages follow the NOSTR protocol specification for client-to-relay communication.
+///
+/// A message is `Codable` as what it is on the wire: `JSONEncoder` writes the JSON array
+/// NIP-01 defines for it, such as `["REQ", "sub", {"kinds": [1]}]`, and `JSONDecoder`
+/// reads one. ``encode()`` gives the same array as text.
 public enum ClientMessage: Codable, Sendable {
     /// Publish an event to the relay
     case event(NostrEvent)
@@ -21,6 +25,55 @@ public enum ClientMessage: Codable, Sendable {
     
     /// Close a subscription
     case close(subscriptionId: String)
+    
+    /// The word a message begins with.
+    private enum Verb: String, Codable {
+        case event = "EVENT"
+        case req = "REQ"
+        case close = "CLOSE"
+    }
+    
+    /// Reads a message from the JSON array NIP-01 defines for it.
+    ///
+    /// A `REQ` takes every element after the subscription id for a filter.
+    ///
+    /// - Throws: `DecodingError` if the value is not an array, begins with a word other
+    ///   than `EVENT`, `REQ` or `CLOSE`, or lacks a part its message needs.
+    public init(from decoder: any Decoder) throws {
+        var parts = try decoder.unkeyedContainer()
+        switch try parts.decode(Verb.self) {
+        case .event:
+            self = .event(try parts.decode(NostrEvent.self))
+        case .req:
+            let subscriptionId = try parts.decode(String.self)
+            var filters: [Filter] = []
+            while !parts.isAtEnd {
+                filters.append(try parts.decode(Filter.self))
+            }
+            self = .req(subscriptionId: subscriptionId, filters: filters)
+        case .close:
+            self = .close(subscriptionId: try parts.decode(String.self))
+        }
+    }
+    
+    /// Writes the message as the JSON array NIP-01 defines for it.
+    public func encode(to encoder: any Encoder) throws {
+        var parts = encoder.unkeyedContainer()
+        switch self {
+        case .event(let event):
+            try parts.encode(Verb.event)
+            try parts.encode(event)
+        case .req(let subscriptionId, let filters):
+            try parts.encode(Verb.req)
+            try parts.encode(subscriptionId)
+            for filter in filters {
+                try parts.encode(filter)
+            }
+        case .close(let subscriptionId):
+            try parts.encode(Verb.close)
+            try parts.encode(subscriptionId)
+        }
+    }
     
     /// Encodes the message to JSON format for transmission to relays.
     /// 
@@ -72,6 +125,10 @@ public enum ClientMessage: Codable, Sendable {
 /// Messages sent from relays to clients.
 /// 
 /// These messages follow the NOSTR protocol specification for relay-to-client communication.
+///
+/// A message is `Codable` as what it is on the wire: `JSONDecoder` reads the JSON array
+/// NIP-01 defines for it, such as `["EOSE", "sub"]`, and `JSONEncoder` writes one.
+/// ``decode(from:)`` reads the same array from text.
 public enum RelayMessage: Codable, Sendable {
     /// An event matching a subscription
     case event(subscriptionId: String, event: NostrEvent)
@@ -90,6 +147,82 @@ public enum RelayMessage: Codable, Sendable {
     
     /// Authentication challenge from the relay
     case auth(challenge: String)
+    
+    /// The word a message begins with.
+    private enum Verb: String, Codable {
+        case event = "EVENT"
+        case ok = "OK"
+        case eose = "EOSE"
+        case closed = "CLOSED"
+        case notice = "NOTICE"
+        case auth = "AUTH"
+    }
+    
+    /// Reads a message from the JSON array NIP-01 defines for it.
+    ///
+    /// Like ``decode(from:)``, this takes an `OK` or a `CLOSED` that ends without its
+    /// text, which relays send although NIP-01 asks for one: the message is then `nil`.
+    ///
+    /// - Throws: `DecodingError` if the value is not an array, begins with a word that
+    ///   is not a relay message's, or lacks a part its message needs.
+    public init(from decoder: any Decoder) throws {
+        var parts = try decoder.unkeyedContainer()
+        switch try parts.decode(Verb.self) {
+        case .event:
+            let subscriptionId = try parts.decode(String.self)
+            self = .event(subscriptionId: subscriptionId, event: try parts.decode(NostrEvent.self))
+        case .ok:
+            let eventId = try parts.decode(EventID.self)
+            let accepted = try parts.decode(Bool.self)
+            self = .ok(eventId: eventId, accepted: accepted, message: Self.closingText(in: &parts))
+        case .eose:
+            self = .eose(subscriptionId: try parts.decode(String.self))
+        case .closed:
+            let subscriptionId = try parts.decode(String.self)
+            self = .closed(subscriptionId: subscriptionId, message: Self.closingText(in: &parts))
+        case .notice:
+            self = .notice(message: try parts.decode(String.self))
+        case .auth:
+            self = .auth(challenge: try parts.decode(String.self))
+        }
+    }
+    
+    /// Writes the message as the JSON array NIP-01 defines for it.
+    ///
+    /// NIP-01 gives `OK` and `CLOSED` a text in every case, so a message without one is
+    /// written with an empty text, and reads back as `""` rather than `nil`.
+    public func encode(to encoder: any Encoder) throws {
+        var parts = encoder.unkeyedContainer()
+        switch self {
+        case .event(let subscriptionId, let event):
+            try parts.encode(Verb.event)
+            try parts.encode(subscriptionId)
+            try parts.encode(event)
+        case .ok(let eventId, let accepted, let message):
+            try parts.encode(Verb.ok)
+            try parts.encode(eventId)
+            try parts.encode(accepted)
+            try parts.encode(message ?? "")
+        case .eose(let subscriptionId):
+            try parts.encode(Verb.eose)
+            try parts.encode(subscriptionId)
+        case .closed(let subscriptionId, let message):
+            try parts.encode(Verb.closed)
+            try parts.encode(subscriptionId)
+            try parts.encode(message ?? "")
+        case .notice(let message):
+            try parts.encode(Verb.notice)
+            try parts.encode(message)
+        case .auth(let challenge):
+            try parts.encode(Verb.auth)
+            try parts.encode(challenge)
+        }
+    }
+    
+    /// The text an `OK` or a `CLOSED` ends with, if the relay sent one.
+    private static func closingText(in parts: inout any UnkeyedDecodingContainer) -> String? {
+        parts.isAtEnd ? nil : try? parts.decode(String.self)
+    }
     
     /// Decodes a relay message from JSON format.
     /// 
