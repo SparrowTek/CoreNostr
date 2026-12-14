@@ -197,6 +197,7 @@ struct NIP51Tests {
     }
     
     @Test("Encrypt and decrypt list items")
+    @available(*, deprecated)
     func testEncryptDecryptListItems() throws {
         let items: [ListItem] = [
             .publicKey("pubkey1", relay: "wss://relay.com"),

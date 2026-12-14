@@ -355,18 +355,30 @@ public struct CoreNostr {
         )
     }
     
-    /// Creates an encrypted direct message event using NIP-44 encryption.
+    /// Creates a kind 4 event whose content is a NIP-44 payload - DEPRECATED.
     ///
-    /// NIP-44 provides better security than NIP-04 with proper padding and
-    /// modern encryption (ChaCha20-Poly1305).
+    /// **⚠️ NOT A STANDARD**: no NIP defines this event. Kind 4 belongs to NIP-04, and
+    /// NIP-44 says of its own format that it "SHOULD NOT be used as a drop-in replacement
+    /// for NIP-04 payloads": another client takes the event for a NIP-04 message and
+    /// cannot read it. Like every kind 4 event it also shows who wrote to whom, and when.
+    ///
+    /// Private direct messages are NIP-17:
+    /// ``NIP17/createDirectMessage(content:senderKeyPair:recipientPublicKeys:replyTo:subject:relayUrls:)``.
+    /// To encrypt something that is not a direct message, use
+    /// ``KeyPair/encryptNIP44(message:to:)``.
+    ///
+    /// The content is encrypted with NIP-44 version 2 (ChaCha20 with an HMAC-SHA256
+    /// tag), and the event carries a `["nip44-version", "2"]` tag of this package's own
+    /// making.
     ///
     /// - Parameters:
     ///   - senderKeyPair: The sender's key pair for encryption and signing
     ///   - recipientPublicKey: The recipient's public key
     ///   - message: The plaintext message to encrypt
     ///   - replyToEventId: Optional event ID this message is replying to
-    /// - Returns: A signed encrypted direct message event
+    /// - Returns: A signed kind 4 event with NIP-44 content
     /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if encryption or signing fails
+    @available(*, deprecated, message: "A kind 4 event with a NIP-44 payload is not defined by any NIP, and other clients cannot read it. Use NIP17.createDirectMessage for private direct messages.")
     public static func createDirectMessageEventNIP44(
         senderKeyPair: KeyPair,
         recipientPublicKey: PublicKey,
@@ -400,14 +412,24 @@ public struct CoreNostr {
         )
     }
     
-    /// Decrypts an encrypted direct message event using NIP-44.
+    /// Decrypts a kind 4 event whose content is a NIP-44 payload - DEPRECATED.
+    ///
+    /// **⚠️ NOT A STANDARD**: only
+    /// ``createDirectMessageEventNIP44(senderKeyPair:recipientPublicKey:message:replyToEventId:)``
+    /// writes such events; no NIP defines them. This method is provided to read the ones
+    /// that were written.
+    ///
+    /// Private direct messages are NIP-17: ``NIP17/receiveDirectMessage(_:recipientKeyPair:)``.
+    /// To decrypt a NIP-44 payload that is not a direct message, use
+    /// ``KeyPair/decryptNIP44(payload:from:)``.
     ///
     /// - Parameters:
-    ///   - event: The encrypted direct message event to decrypt
+    ///   - event: The kind 4 event to decrypt
     ///   - recipientKeyPair: The recipient's key pair for decryption
     /// - Returns: The decrypted plaintext message
-    /// - Throws: ``NostrError/invalidEvent(reason:)`` if the event is not a valid direct message
+    /// - Throws: ``NostrError/invalidEvent(reason:)`` if the event is not a kind 4 event
     /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if decryption fails
+    @available(*, deprecated, message: "A kind 4 event with a NIP-44 payload is not defined by any NIP. Use NIP17.receiveDirectMessage for private direct messages.")
     public static func decryptDirectMessageNIP44(
         event: NostrEvent,
         recipientKeyPair: KeyPair

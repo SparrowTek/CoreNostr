@@ -763,7 +763,9 @@ func followListDecodesOlderForm() async throws {
     #expect(directMessage.encryptedDataSize != nil)
 }
 
-@Test func directMessageEventCreation() async throws {
+@Test
+@available(*, deprecated)
+func directMessageEventCreation() async throws {
     let senderKeyPair = try KeyPair.generate()
     let recipientKeyPair = try KeyPair.generate()
     let message = "Test message"
@@ -905,7 +907,9 @@ func randomizedPastTimestampWindow() async throws {
     #expect(!invalidMessage2.isValidEncryptedContent())
 }
 
-@Test func directMessageEventKind() async throws {
+@Test
+@available(*, deprecated)
+func directMessageEventKind() async throws {
     #expect(EventKind.encryptedDirectMessage.rawValue == 4)
     #expect(EventKind.encryptedDirectMessage.description == "Encrypted Direct Message")
     
@@ -923,7 +927,9 @@ func randomizedPastTimestampWindow() async throws {
     #expect(event.isEncryptedDirectMessage)
 }
 
-@Test func coreNostrDirectMessageAPI() async throws {
+@Test
+@available(*, deprecated)
+func coreNostrDirectMessageAPI() async throws {
     let senderKeyPair = try CoreNostr.createKeyPair()
     let recipientKeyPair = try CoreNostr.createKeyPair()
     let message = "Hello from CoreNostr API!"
@@ -976,6 +982,44 @@ func randomizedPastTimestampWindow() async throws {
         #expect(Bool(false), "Should have thrown an error")
     } catch {
         #expect(error is NostrError)
+    }
+}
+
+@Test("The kind 4 event with a NIP-44 payload is what its documentation says, and can still be read")
+@available(*, deprecated)
+func kindFourEventWithNIP44Payload() throws {
+    let sender = try KeyPair.generate()
+    let recipient = try KeyPair.generate()
+    let repliedTo = String(repeating: "d", count: 64)
+    let message = "Hello from an event no NIP defines"
+
+    let event = try CoreNostr.createDirectMessageEventNIP44(
+        senderKeyPair: sender,
+        recipientPublicKey: recipient.publicKey,
+        message: message,
+        replyToEventId: repliedTo
+    )
+
+    // Kind 4, addressed in the clear, and marked with a tag of this package's own making.
+    #expect(event.kind == EventKind.encryptedDirectMessage.rawValue)
+    #expect(event.tags == [["p", recipient.publicKey], ["e", repliedTo], ["nip44-version", "2"]])
+    #expect(try CoreNostr.verifyEvent(event))
+
+    // Whoever takes a kind 4 event for what NIP-04 says it is cannot read this one.
+    #expect(throws: NostrError.self) {
+        try CoreNostr.decryptDirectMessage(event: event, recipientKeyPair: recipient)
+    }
+
+    let decrypted = try CoreNostr.decryptDirectMessageNIP44(event: event, recipientKeyPair: recipient)
+    #expect(decrypted == message)
+
+    let note = try CoreNostr.createTextNote(keyPair: sender, content: "Not a direct message")
+    let error = try #require(throws: NostrError.self) {
+        try CoreNostr.decryptDirectMessageNIP44(event: note, recipientKeyPair: recipient)
+    }
+    guard case .invalidEvent(reason: .invalidKind) = error else {
+        Issue.record("Expected an invalid kind, got \(error)")
+        return
     }
 }
 

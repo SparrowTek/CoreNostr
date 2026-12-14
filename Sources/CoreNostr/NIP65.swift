@@ -145,7 +145,6 @@ public extension CoreNostr {
         return try keyPair.signEvent(event)
     }
     
-    /// Create a relay list metadata event from relay URLs
     /// A relay list (kind 10002) as a template for a ``NostrSigner``.
     ///
     /// - Parameters:
@@ -163,7 +162,8 @@ public extension CoreNostr {
             createdAt: createdAt
         )
     }
-    
+
+    /// Create a relay list metadata event from relay URLs
     static func createRelayListMetadata(
         readWrite: [String] = [],
         readOnly: [String] = [],
@@ -193,10 +193,13 @@ public extension NostrEvent {
     }
 }
 
-// MARK: - Relay Discovery Helper
+// MARK: - Relay Selection
 
-/// Helper for discovering relays for users
-public struct RelayDiscovery: Sendable {
+/// NIP-65 relay selection: which of a user's relays to read from, and which to publish to.
+///
+/// These work on relay lists that are already at hand. Finding the lists on the network
+/// is NostrKit's `RelayDiscovery`.
+public enum NIP65 {
     /// Get suggested relays to download events from a specific author
     ///
     /// According to NIP-65:

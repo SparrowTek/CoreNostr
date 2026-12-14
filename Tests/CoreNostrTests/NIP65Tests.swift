@@ -162,8 +162,8 @@ struct NIP65Tests {
         #expect(metadata?.writeRelays.count == 2) // rw + write
     }
     
-    @Test("Relay discovery for authored events")
-    func testRelayDiscoveryForAuthoredEvents() {
+    @Test("Relay selection for authored events")
+    func testRelaySelectionForAuthoredEvents() {
         let metadata = RelayListMetadata(
             readWrite: ["wss://rw.com"],
             readOnly: ["wss://read.com"],
@@ -171,7 +171,7 @@ struct NIP65Tests {
         )
         
         // For authored events, use write relays
-        let authoredRelays = RelayDiscovery.getRelaysForAuthor(
+        let authoredRelays = NIP65.getRelaysForAuthor(
             metadata,
             forAuthoredEvents: true
         )
@@ -180,7 +180,7 @@ struct NIP65Tests {
         #expect(authoredRelays.contains("wss://write.com"))
         
         // For events mentioning the author, use read relays
-        let mentionRelays = RelayDiscovery.getRelaysForAuthor(
+        let mentionRelays = NIP65.getRelaysForAuthor(
             metadata,
             forAuthoredEvents: false
         )
@@ -189,8 +189,8 @@ struct NIP65Tests {
         #expect(mentionRelays.contains("wss://read.com"))
     }
     
-    @Test("Relay discovery for publishing")
-    func testRelayDiscoveryForPublishing() {
+    @Test("Relay selection for publishing")
+    func testRelaySelectionForPublishing() {
         let authorMetadata = RelayListMetadata(
             readWrite: ["wss://author-rw.com"],
             writeOnly: ["wss://author-write.com"]
@@ -205,7 +205,7 @@ struct NIP65Tests {
             readOnly: ["wss://user2-read.com"]
         )
         
-        let publishRelays = RelayDiscovery.getRelaysForPublishing(
+        let publishRelays = NIP65.getRelaysForPublishing(
             authorMetadata: authorMetadata,
             taggedUsersMetadata: [taggedUser1, taggedUser2]
         )
@@ -226,7 +226,7 @@ struct NIP65Tests {
             readWrite: ["wss://rw1.com", "wss://rw2.com"],
             readOnly: ["wss://read.com"]
         )
-        let goodWarnings = RelayDiscovery.validateRelayList(goodMetadata)
+        let goodWarnings = NIP65.validateRelayList(goodMetadata)
         #expect(goodWarnings.isEmpty)
         
         // Too many relays
@@ -235,7 +235,7 @@ struct NIP65Tests {
             readOnly: ["wss://read1.com", "wss://read2.com"],
             writeOnly: ["wss://write1.com", "wss://write2.com"]
         )
-        let tooManyWarnings = RelayDiscovery.validateRelayList(tooManyMetadata)
+        let tooManyWarnings = NIP65.validateRelayList(tooManyMetadata)
         #expect(tooManyWarnings.count == 2)
         #expect(tooManyWarnings.contains { $0.contains("Too many read relays") })
         #expect(tooManyWarnings.contains { $0.contains("Too many write relays") })
@@ -244,14 +244,14 @@ struct NIP65Tests {
         let noReadMetadata = RelayListMetadata(
             writeOnly: ["wss://write.com"]
         )
-        let noReadWarnings = RelayDiscovery.validateRelayList(noReadMetadata)
+        let noReadWarnings = NIP65.validateRelayList(noReadMetadata)
         #expect(noReadWarnings.contains { $0.contains("No read relays") })
         
         // No write relays
         let noWriteMetadata = RelayListMetadata(
             readOnly: ["wss://read.com"]
         )
-        let noWriteWarnings = RelayDiscovery.validateRelayList(noWriteMetadata)
+        let noWriteWarnings = NIP65.validateRelayList(noWriteMetadata)
         #expect(noWriteWarnings.contains { $0.contains("No write relays") })
     }
     

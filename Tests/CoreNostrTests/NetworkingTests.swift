@@ -66,7 +66,7 @@ actor StubRelayIO: RelayIOProtocol {
     // Valid EVENT JSON per protocol
     let eventJson = "[\"EVENT\",\"sub1\",{\"id\":\"abc123\",\"pubkey\":\"def456\",\"created_at\":1234567890,\"kind\":1,\"tags\":[],\"content\":\"Hello\",\"sig\":\"signature123\"}]"
     let stubIO = StubRelayIO(jsonToEmit: eventJson)
-    let relay = await RelayConnection(io: stubIO)
+    let relay = RelayConnection(io: stubIO)
     try await relay.connect(to: #require(URL(string: "wss://example.com")))
     
     var received: RelayMessage?
@@ -129,7 +129,7 @@ actor StubRelayIO: RelayIOProtocol {
     
     // Enqueue multiple REQ messages rapidly; coalescing drops older duplicates
     let filter = Filter(kinds: [1], limit: 1)
-    for i in 0..<3 {
+    for _ in 0..<3 {
         let msg = ClientMessage.req(subscriptionId: "sub", filters: [filter])
         try await relay.send(msg)
     }

@@ -209,6 +209,7 @@ struct SecurityTests {
     }
     
     @Test("A string can be emptied, which is all that can be done to one")
+    @available(*, deprecated)
     func testSecureClearString() {
         var sensitiveString = "sensitive private key"
         

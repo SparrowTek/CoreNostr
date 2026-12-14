@@ -8,6 +8,7 @@ struct NIPFixtures {
     // MARK: - NIP-04 Legacy Direct Messages
     
     @Test("NIP-04 legacy DM encryption/decryption")
+    @available(*, deprecated)
     func testNIP04LegacyDM() throws {
         // Test vector for NIP-04 legacy encrypted direct messages
         let senderKeyPair = try KeyPair(privateKey: "5a0e7d3e5f8c3a2b1d9e4f6c8b3a7d2e9f4c6b8a3d7e2f9c4b6a8d3e7f2c9b4a")
@@ -38,6 +39,7 @@ struct NIPFixtures {
     }
     
     @Test("NIP-04 DM with reply tag")
+    @available(*, deprecated)
     func testNIP04DMWithReply() throws {
         let senderKeyPair = try KeyPair.generate()
         let recipientKeyPair = try KeyPair.generate()
@@ -101,13 +103,14 @@ struct NIPFixtures {
             pubkey: senderKeyPair.publicKey,
             createdAt: Date(),
             kind: 14, // Chat message kind
-            tags: [],
+            tags: [["p", recipientPublicKey]],
             content: "Private message content"
         )
         
         // This would be encrypted and wrapped
         // Testing the structure expectations
         #expect(rumor.kind == 14)
+        #expect(rumor.tags == [["p", recipientPublicKey]])
         #expect(!rumor.content.isEmpty)
     }
     
