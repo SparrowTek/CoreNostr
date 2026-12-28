@@ -254,8 +254,8 @@ struct NIP44Tests {
     
     @Test("Maximum message size")
     func testMaximumMessageSize() throws {
-        // Create max size message (64KB - 1)
-        let plaintext = String(repeating: "x", count: 65535)
+        // Create max size message (1 MiB)
+        let plaintext = String(repeating: "x", count: 1_048_576)
         
         let encrypted = try NIP44.encrypt(
             plaintext: plaintext,
@@ -275,13 +275,27 @@ struct NIP44Tests {
     @Test("Message too large throws")
     func testMessageTooLargeThrows() throws {
         // Create oversized message
-        let plaintext = String(repeating: "x", count: 65536)
+        let plaintext = String(repeating: "x", count: 1_048_577)
         
         #expect(throws: NIP44.NIP44Error.invalidPayload) {
             _ = try NIP44.encrypt(
                 plaintext: plaintext,
                 senderPrivateKey: aliceKeyPair.privateKey,
                 recipientPublicKey: bobKeyPair.publicKey
+            )
+        }
+    }
+
+    @Test("Payload larger than the largest message can make is not decoded")
+    func testPayloadTooLargeThrows() throws {
+        // Base64 of version, nonce, length, 1 MiB and MAC is 1,398,196 characters.
+        let payload = String(repeating: "A", count: 1_398_200)
+
+        #expect(throws: NIP44.NIP44Error.invalidPayload) {
+            _ = try NIP44.decrypt(
+                payload: payload,
+                recipientPrivateKey: bobKeyPair.privateKey,
+                senderPublicKey: aliceKeyPair.publicKey
             )
         }
     }
@@ -705,7 +719,8 @@ struct NIP44OfficialVectorTests {
             (800, 896),
             (900, 1024),
             (1020, 1024),
-            (65536, 65536)  // Note: 65536 tests calcPaddedLen, not actual encryption (max plaintext is 65535)
+            (65536, 65536),
+            (65537, 81920)
         ]
         
         // Test the padding calculation function directly
@@ -715,9 +730,8 @@ struct NIP44OfficialVectorTests {
                    "calcPaddedLen(\(vector.unpadded)) = \(computed), expected \(vector.expected)")
         }
         
-        // Additionally, verify encryption works for lengths within valid range (1-65535)
-        let encryptableVectors = vectors.filter { $0.unpadded <= 65535 }
-        for vector in encryptableVectors {
+        // Additionally, verify encryption works for every one of these lengths
+        for vector in vectors {
             let plaintext = String(repeating: "x", count: vector.unpadded)
             let keyPair = try KeyPair.generate()
             let recipientKeyPair = try KeyPair.generate()
@@ -733,8 +747,10 @@ struct NIP44OfficialVectorTests {
                 continue
             }
             
-            // Payload structure: version(1) + nonce(32) + ciphertext(2 + paddedLen) + hmac(32)
-            let expectedPayloadSize = 1 + 32 + (2 + vector.expected) + 32
+            // Payload structure: version(1) + nonce(32) + ciphertext(prefix + paddedLen) + hmac(32),
+            // with the length in 2 bytes up to 65535, and in 6 from there on
+            let prefixLen = vector.unpadded < 65536 ? 2 : 6
+            let expectedPayloadSize = 1 + 32 + (prefixLen + vector.expected) + 32
             #expect(payloadData.count == expectedPayloadSize, 
                    "For unpadded \(vector.unpadded): expected payload size \(expectedPayloadSize), got \(payloadData.count)")
         }
@@ -890,33 +906,115 @@ struct NIP44OfficialVectorTests {
     
     @Test("Official invalid message length vectors")
     func testInvalidMessageLengths() throws {
-        // Official test vectors from nip44.vectors.json invalid.encrypt_msg_lengths
-        let invalidLengths = [0, 65536, 100000]
-        
+        // nip44.vectors.json invalid.encrypt_msg_lengths also lists 65536 and 100000. The
+        // specification has allowed those since June 2026: see the extended vectors below.
         let keyPair = try KeyPair.generate()
         let recipientKeyPair = try KeyPair.generate()
-        
-        for length in invalidLengths {
-            if length == 0 {
-                // Empty string should fail
-                #expect(throws: NIP44.NIP44Error.invalidPayload, "Length 0 should throw") {
-                    _ = try NIP44.encrypt(
-                        plaintext: "",
-                        senderPrivateKey: keyPair.privateKey,
-                        recipientPublicKey: recipientKeyPair.publicKey
-                    )
-                }
-            } else {
-                // Strings larger than 65535 should fail
-                let plaintext = String(repeating: "x", count: length)
-                #expect(throws: NIP44.NIP44Error.invalidPayload, "Length \(length) should throw") {
-                    _ = try NIP44.encrypt(
-                        plaintext: plaintext,
-                        senderPrivateKey: keyPair.privateKey,
-                        recipientPublicKey: recipientKeyPair.publicKey
-                    )
-                }
-            }
+
+        #expect(throws: NIP44.NIP44Error.invalidPayload, "Length 0 should throw") {
+            _ = try NIP44.encrypt(
+                plaintext: "",
+                senderPrivateKey: keyPair.privateKey,
+                recipientPublicKey: recipientKeyPair.publicKey
+            )
+        }
+    }
+
+    // MARK: - Extended length prefix
+
+    /// A row of the table "Extended length prefix test vectors" in the specification.
+    struct ExtendedVector: Sendable, CustomTestStringConvertible {
+        let plaintextLength: Int
+        let plaintextHash: String
+        let payloadHash: String
+
+        var testDescription: String { "\(plaintextLength) bytes" }
+
+        static let all = [
+            ExtendedVector(
+                plaintextLength: 65_535,
+                plaintextHash: "6e1bebca6a8229364a162a72ef064826c4cd7457bf54f190ef782bd9deff3e42",
+                payloadHash: "6d8c2810d1e870fbaa1f0a0937126cca837a15f9260e27060c331d70a3c0bc84"
+            ),
+            ExtendedVector(
+                plaintextLength: 65_536,
+                plaintextHash: "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a",
+                payloadHash: "b7b4edb36ba92e267d322d56d9aebc22e7fa96ff52e3c12adc07f07a43cbc616"
+            ),
+            ExtendedVector(
+                plaintextLength: 65_537,
+                plaintextHash: "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430",
+                payloadHash: "eeb7c7c5373894ea2c1547cfd3ccb15d5a0b2d619da852e5c79df792dcc9e435"
+            ),
+        ]
+    }
+
+    /// The private keys 1 and 2, which the specification's conversation key belongs to.
+    private static let vectorSender = String(repeating: "0", count: 63) + "1"
+    private static let vectorRecipient = String(repeating: "0", count: 63) + "2"
+
+    @Test("Official extended length prefix vectors", arguments: ExtendedVector.all)
+    func testExtendedLengthPrefix(vector: ExtendedVector) throws {
+        let sender = try KeyPair(privateKey: Self.vectorSender)
+        let recipient = try KeyPair(privateKey: Self.vectorRecipient)
+        let plaintext = String(repeating: "a", count: vector.plaintextLength)
+        #expect(Data(CryptoKit.SHA256.hash(data: Data(plaintext.utf8))).hex == vector.plaintextHash)
+
+        let payload = try NIP44.encrypt(
+            plaintext: plaintext,
+            senderPrivateKey: sender.privateKey,
+            recipientPublicKey: recipient.publicKey,
+            nonce: Data(repeating: 0, count: 31) + [1]
+        )
+        #expect(Data(CryptoKit.SHA256.hash(data: Data(payload.utf8))).hex == vector.payloadHash)
+
+        let decrypted = try NIP44.decrypt(
+            payload: payload,
+            recipientPrivateKey: recipient.privateKey,
+            senderPublicKey: sender.publicKey
+        )
+        #expect(decrypted == plaintext)
+    }
+
+    /// Length prefixes that are wrong, or written the wrong way.
+    private static let invalidPrefixes: [[UInt8]] = [
+        [0, 0, 0, 0, 0, 32],              // extended form for a length that fits into two bytes
+        [0, 0, 0, 0, 0xFF, 0xFF],         // the same, with the largest such length
+        [0, 0, 0, 1, 0, 0],               // announces more than there is
+        [0, 0, 0xFF, 0xFF, 0xFF, 0xFF],   // announces more than is accepted
+        [0, 0],                           // a length of zero
+    ]
+
+    @Test("Length prefix that is wrong or written the wrong way is refused", arguments: invalidPrefixes)
+    func testInvalidLengthPrefix(prefix: [UInt8]) {
+        #expect(throws: NIP44.NIP44Error.invalidPadding) {
+            _ = try NIP44.testUnpad(Data(prefix) + Data(repeating: 0x61, count: 32))
+        }
+    }
+
+    @Test("Length prefix that is cut off is refused", arguments: 0...5)
+    func testTruncatedLengthPrefix(count: Int) {
+        let prefix = Data([0, 0, 0, 1, 0, 0]).prefix(count)
+        #expect(throws: NIP44.NIP44Error.invalidPadding) {
+            _ = try NIP44.testUnpad(prefix)
+        }
+    }
+
+    @Test("Extended padding that is not zero, or of another length than expected, is refused")
+    func testInvalidExtendedPadding() throws {
+        var padded = Data([0, 0, 0, 1, 0, 1])
+        padded.append(Data(repeating: 0x61, count: 65_537))
+        padded.append(Data(count: 81_920 - 65_537))
+        #expect(try NIP44.testUnpad(padded).count == 65_537)
+
+        #expect(throws: NIP44.NIP44Error.invalidPadding) {
+            _ = try NIP44.testUnpad(padded.dropLast() + [1])
+        }
+        #expect(throws: NIP44.NIP44Error.invalidPadding) {
+            _ = try NIP44.testUnpad(padded + [0])
+        }
+        #expect(throws: NIP44.NIP44Error.invalidPadding) {
+            _ = try NIP44.testUnpad(padded.dropLast())
         }
     }
     

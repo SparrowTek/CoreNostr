@@ -52,13 +52,27 @@ public enum NIP44 {
     /// Minimum plaintext size
     private static let minPlaintextSize = 1
 
-    /// Maximum plaintext size (64KB - 1)
-    private static let maxPlaintextSize = 65535
+    /// Maximum plaintext size: 1 MiB.
+    ///
+    /// The format goes up to 4 GiB and leaves the limit to the implementation. Relays
+    /// take messages of around a megabyte, so nothing larger would get through anyway.
+    private static let maxPlaintextSize = 1_048_576
+
+    /// The size from which on a plaintext's length is written in the extended form.
+    private static let extendedPrefixThreshold = 65_536
+
+    /// The number of Base64 characters the largest plaintext ends up as:
+    /// version (1), nonce (32), length (6), padded plaintext and MAC (32).
+    private static let maxPayloadLength = (1 + 32 + 6 + calcPaddedLen(maxPlaintextSize) + 32 + 2) / 3 * 4
 
     /// HKDF salt for NIP-44 v2 conversation-key derivation.
     private static let conversationKeySalt = Data("nip44-v2".utf8)
     
     /// Encrypt a message using NIP-44 specification
+    ///
+    /// A message takes 1 byte to 1 MiB. From 65,536 bytes on its length is written in the
+    /// extended form, which the specification has had since June 2026: software from
+    /// before that cannot read such a message.
     /// - Parameters:
     ///   - plaintext: The message to encrypt
     ///   - senderPrivateKey: Sender's private key
@@ -162,6 +176,10 @@ public enum NIP44 {
         // Validate keys
         try Validation.validatePrivateKey(recipientPrivateKey)
         try Validation.validatePublicKey(senderPublicKey)
+        // Refuse what no accepted message can make before decoding it
+        guard payload.utf8.count <= maxPayloadLength else {
+            throw NIP44Error.invalidPayload
+        }
         // Decode from base64
         guard let payloadData = Data(base64Encoded: payload) else {
             throw NIP44Error.invalidPayload
@@ -396,25 +414,30 @@ public enum NIP44 {
     
     /// Pad plaintext according to NIP-44 specification.
     ///
-    /// Padding format: `[plaintext_length: u16 BE][plaintext][zero_bytes]`
+    /// Padding format: `[plaintext_length: u16 BE][plaintext][zero_bytes]`, or, from
+    /// 65,536 bytes on, `[0x00, 0x00][plaintext_length: u32 BE][plaintext][zero_bytes]`.
     ///
-    /// The 2-byte big-endian length prefix allows precise extraction during unpadding,
+    /// The big-endian length prefix allows precise extraction during unpadding,
     /// even if the plaintext contains trailing zero bytes.
     private static func pad(_ plaintext: Data) -> Data {
         let unpaddedLen = plaintext.count
         let paddedLen = calcPaddedLen(unpaddedLen)
         
-        // Build padded message: [2-byte BE length][plaintext][zeros]
-        var result = Data(capacity: 2 + paddedLen)
+        // Build padded message: [length][plaintext][zeros]
+        var result = Data(capacity: 6 + paddedLen)
         
-        // Write plaintext length as 2-byte big-endian
-        result.append(UInt8((unpaddedLen >> 8) & 0xFF))
-        result.append(UInt8(unpaddedLen & 0xFF))
+        // Write plaintext length as big-endian
+        if unpaddedLen < extendedPrefixThreshold {
+            withUnsafeBytes(of: UInt16(unpaddedLen).bigEndian) { result.append(contentsOf: $0) }
+        } else {
+            result.append(contentsOf: [0, 0])
+            withUnsafeBytes(of: UInt32(unpaddedLen).bigEndian) { result.append(contentsOf: $0) }
+        }
         
         // Append plaintext
         result.append(plaintext)
         
-        // Append zero padding to reach paddedLen total (after the 2-byte prefix)
+        // Append zero padding to reach paddedLen total (after the prefix)
         let zeroCount = paddedLen - unpaddedLen
         if zeroCount > 0 {
             result.append(Data(repeating: 0, count: zeroCount))
@@ -425,16 +448,10 @@ public enum NIP44 {
     
     /// Unpad plaintext according to NIP-44 specification.
     ///
-    /// Reads the 2-byte big-endian length prefix and extracts exactly that many bytes.
+    /// Reads the length prefix and extracts exactly that many bytes.
     /// Validates that the padding is correct per the spec.
     private static func unpad(_ paddedData: Data) throws -> Data {
-        // Need at least 2 bytes for length prefix + 1 byte minimum plaintext
-        guard paddedData.count >= 3 else {
-            throw NIP44Error.invalidPadding
-        }
-        
-        // Read 2-byte big-endian length prefix
-        let unpaddedLen = (Int(paddedData[0]) << 8) | Int(paddedData[1])
+        let (unpaddedLen, prefixLen) = try readLengthPrefix(of: paddedData)
         
         // Validate length is within allowed range
         guard unpaddedLen >= minPlaintextSize && unpaddedLen <= maxPlaintextSize else {
@@ -442,27 +459,47 @@ public enum NIP44 {
         }
         
         // Validate we have enough data
-        guard paddedData.count >= 2 + unpaddedLen else {
+        guard paddedData.count >= prefixLen + unpaddedLen else {
             throw NIP44Error.invalidPadding
         }
         
-        // Extract plaintext (bytes after 2-byte prefix)
-        let plaintext = Data(paddedData[2..<(2 + unpaddedLen)])
-        
         // Verify padding length matches expected calculation
         let expectedPaddedLen = calcPaddedLen(unpaddedLen)
-        guard paddedData.count == 2 + expectedPaddedLen else {
+        guard paddedData.count == prefixLen + expectedPaddedLen else {
             throw NIP44Error.invalidPadding
         }
         
         // Verify all padding bytes are zero (constant-time would be better but this is post-MAC)
-        for i in (2 + unpaddedLen)..<paddedData.count {
-            guard paddedData[i] == 0 else {
-                throw NIP44Error.invalidPadding
-            }
+        guard paddedData.dropFirst(prefixLen + unpaddedLen).allSatisfy({ $0 == 0 }) else {
+            throw NIP44Error.invalidPadding
         }
         
-        return plaintext
+        // Extract plaintext (bytes after the prefix)
+        return Data(paddedData.dropFirst(prefixLen).prefix(unpaddedLen))
+    }
+
+    /// Reads the length a padded plaintext starts with.
+    ///
+    /// - Returns: The length of the plaintext, and the number of bytes the prefix takes up.
+    private static func readLengthPrefix(of paddedData: Data) throws -> (unpaddedLen: Int, prefixLen: Int) {
+        guard paddedData.count >= 2 else {
+            throw NIP44Error.invalidPadding
+        }
+        let shortLen = paddedData.prefix(2).reduce(0) { $0 << 8 | Int($1) }
+        guard shortLen == 0 else {
+            return (shortLen, 2)
+        }
+
+        // No plaintext is empty, so two zero bytes announce the extended form. A length
+        // that fits into two bytes must not be written this way.
+        guard paddedData.count >= 6 else {
+            throw NIP44Error.invalidPadding
+        }
+        let extendedLen = paddedData.dropFirst(2).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        guard extendedLen >= extendedPrefixThreshold else {
+            throw NIP44Error.invalidPadding
+        }
+        return (extendedLen, 6)
     }
 
     // MARK: - Test Helpers
@@ -497,6 +534,11 @@ public enum NIP44 {
     /// Internal helper for tests: calculate padded length for a given unpadded length
     internal static func testCalcPaddedLen(_ unpaddedLen: Int) -> Int {
         calcPaddedLen(unpaddedLen)
+    }
+
+    /// Internal helper for tests: take the plaintext out of its padding
+    internal static func testUnpad(_ paddedData: Data) throws -> Data {
+        try unpad(paddedData)
     }
     #endif
 }

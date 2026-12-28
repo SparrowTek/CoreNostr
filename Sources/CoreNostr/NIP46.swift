@@ -490,6 +490,8 @@ public enum NIP46 {
         case decryptionFailed(String)
         case timeout
         case unauthorized
+        /// The signer asked its user, who said no.
+        case declined
         case methodNotSupported(String)
         case invalidResponse
         case serializationFailed
@@ -513,6 +515,8 @@ public enum NIP46 {
                 return "Request timed out"
             case .unauthorized:
                 return "Not authorized to perform this operation"
+            case .declined:
+                return "The request was declined"
             case .methodNotSupported(let method):
                 return "Method not supported: \(method)"
             case .invalidResponse:
